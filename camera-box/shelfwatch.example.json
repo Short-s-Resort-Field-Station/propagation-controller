@@ -1,0 +1,7 @@
+{
+  "controller": "http://192.168.1.123/propagate",
+  "token": "PASTE-THE-TOKEN-FROM-THE-CAMERAS-TAB",
+  "sources": { "shelf-1": "csi:0", "shelf-2": "csi:1" },
+  "work_dir": "/var/lib/shelfwatch",
+  "image": "shelfvision:base"
+}

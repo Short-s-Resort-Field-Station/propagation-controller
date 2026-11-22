@@ -43,6 +43,9 @@ type Server struct {
 	cycles       *storage.CycleRepo
 	profiles     *storage.SpeciesProfileRepo
 	batches      *storage.BatchRepo
+	vision       *storage.VisionRepo
+	visionRT     visionRuntime
+	dataDir      string
 	eventLog     *logging.EventLogger
 	push         *notify.Service
 	pushRepo     *storage.PushRepo
@@ -78,6 +81,8 @@ type Deps struct {
 	Push       *notify.Service
 	PushRepo   *storage.PushRepo
 	DB         *sql.DB
+	// DataDir is where the shelf-camera pictures are kept (under vision/).
+	DataDir    string
 	Log        zerolog.Logger
 	Simulation bool
 }
@@ -112,6 +117,8 @@ func newRouter(d Deps) chi.Router {
 		// no new Deps wiring needed at the cmd layer.
 		profiles:   storage.NewSpeciesProfileRepo(d.DB),
 		batches:    storage.NewBatchRepo(d.DB),
+		vision:     storage.NewVisionRepo(d.DB),
+		dataDir:    d.DataDir,
 		eventLog:   d.EventLog,
 		push:       d.Push,
 		pushRepo:   d.PushRepo,
@@ -119,6 +126,12 @@ func newRouter(d Deps) chi.Router {
 		log:        d.Log,
 		startedAt:  time.Now(),
 		simulation: d.Simulation,
+	}
+
+	// The camera watcher needs a database; the route-table tests build a
+	// router without one.
+	if d.DB != nil {
+		go s.visionWatch()
 	}
 
 	r := chi.NewRouter()
@@ -207,6 +220,23 @@ func newRouter(d Deps) chi.Router {
 		r.Post("/batches/{id}/log", s.handleBatchLog)
 		r.Get("/export/batches.csv", s.handleExportBatches)
 		r.Get("/export/batch-log.csv", s.handleExportBatchLog)
+		// 2026-11-21: shelf cameras. A camera box posts pictures and pot
+		// measurements; the dashboard reads them; a Steward manages them.
+		r.Get("/vision", s.handleVisionStatus)
+		r.Get("/vision/config", s.handleVisionConfig)
+		r.Get("/vision/alerts", s.handleVisionAlerts)
+		r.Post("/vision/alerts/{id}/ack", s.handleVisionAckAlert)
+		r.Get("/vision/captures", s.handleVisionCaptures)
+		r.Post("/vision/captures", s.handleVisionIngest)
+		r.Get("/vision/captures/{id}", s.handleVisionCapture)
+		r.Get("/vision/captures/{id}/image", s.handleVisionImage)
+		r.Get("/vision/series", s.handleVisionBatchSeries)
+		r.Post("/vision/capture-now", s.handleVisionCaptureNow)
+		r.Put("/vision/cameras/{key}", s.handleVisionPutCamera)
+		r.Delete("/vision/cameras/{key}", s.handleVisionDeleteCamera)
+		r.Get("/vision/devices", s.handleVisionDevices)
+		r.Post("/vision/devices", s.handleVisionCreateDevice)
+		r.Delete("/vision/devices/{id}", s.handleVisionDeleteDevice)
 		r.Get("/species-profiles", s.handleListSpeciesProfiles)
 		r.Post("/species-profiles", s.handleCreateSpeciesProfile)
 		r.Get("/species-profiles/{id}", s.handleGetSpeciesProfile)

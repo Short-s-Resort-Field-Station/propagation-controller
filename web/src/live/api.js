@@ -50,6 +50,27 @@ async function req(path, opts) {
   return res.json();
 }
 
+// A DELETE that answers 204 has no body to parse.
+async function reqEmpty(path, opts) {
+  let res;
+  try {
+    res = await fetch(BASE + path, withTimeout(opts));
+  } catch (e) {
+    throw new Error(e && e.name === 'TimeoutError' ? 'no reply from the controller — check the status before retrying' : (e && e.message) || 'network error');
+  }
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error || msg; } catch { /* keep statusText */ }
+    if (res.status === 401 && unauthorizedHandler) {
+      try { unauthorizedHandler(msg); } catch { /* never mask the real error */ }
+    }
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+  return true;
+}
+
 const post = (path, body) => req(path, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
@@ -77,6 +98,19 @@ export const api = {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
   }),
   logBatch: (id, body) => post(`/batches/${id}/log`, body),
+  // Shelf cameras (2026-11-21): pictures and pot counts posted by a camera box.
+  vision: () => req('/vision'),
+  visionCaptures: (cameraKey, limit = 200) => req(`/vision/captures?camera=${encodeURIComponent(cameraKey)}&limit=${limit}`),
+  visionCapture: (id) => req(`/vision/captures/${id}`),
+  visionCaptureNow: () => post('/vision/capture-now'),
+  visionAckAlert: (id) => post(`/vision/alerts/${id}/ack`),
+  visionSaveCamera: (key, body) => req(`/vision/cameras/${encodeURIComponent(key)}`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+  }),
+  visionDeleteCamera: (key) => reqEmpty(`/vision/cameras/${encodeURIComponent(key)}`, { method: 'DELETE' }),
+  visionDevices: () => req('/vision/devices'),
+  visionCreateDevice: (name) => post('/vision/devices', { name }),
+  visionDeleteDevice: (id) => reqEmpty(`/vision/devices/${id}`, { method: 'DELETE' }),
   // The control box itself: network, signal, build, uptime. Signed-in only.
   box: () => req('/system/box'),
   zones: () => req('/irrigation/zones'),
@@ -160,3 +194,6 @@ export const api = {
 // of the batch format. Checked against the route table by the contract test.
 export const EXPORT_PATHS = { batches: '/export/batches.csv', log: '/export/batch-log.csv' };
 export const exportUrl = (which) => BASE + EXPORT_PATHS[which];
+// A shelf picture, loaded by an <img> tag. Checked by the contract test too.
+export const VISION_IMAGE_PATH = (id) => `/vision/captures/${id}/image`;
+export const visionImageUrl = (id) => BASE + VISION_IMAGE_PATH(id);

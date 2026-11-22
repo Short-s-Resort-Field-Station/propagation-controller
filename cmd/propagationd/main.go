@@ -272,6 +272,7 @@ func main() {
 		Push:       notifySvc,
 		PushRepo:   pushRepo,
 		DB:         db,
+		DataDir:    cfg.DataDir,
 		Log:        log,
 		Simulation: cfg.Simulation,
 	})

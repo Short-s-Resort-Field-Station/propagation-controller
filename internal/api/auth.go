@@ -59,6 +59,12 @@ func mutationRole(method, path string) string {
 		return "" // login/logout/setup manage themselves
 	case strings.HasPrefix(p, "/push/"):
 		return "" // any signed-in operator owns their own phone (handlers check)
+	case p == "/vision/captures":
+		return "" // a camera box signs with its token; the handler checks it
+	case p == "/vision/capture-now", strings.HasPrefix(p, "/vision/alerts/"):
+		// Asking for a picture and acknowledging an alert are a Grower's work;
+		// cameras, layouts, tokens and thresholds default to the Steward.
+		return auth.RoleOperator
 	case strings.HasPrefix(p, "/batches"):
 		// Growers keep the batch records; removing one for good is a Steward's call.
 		if method == "DELETE" {

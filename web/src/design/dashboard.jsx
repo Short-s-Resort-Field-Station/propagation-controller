@@ -4,12 +4,13 @@ import { AssignModal, SignInModal, Confirm, AlertsModal, HistoryModal, AlertBar,
 import { ControlsTab } from './controls.jsx';
 import { TimeChart } from './timechart.jsx';
 import { BatchesTab } from './batches.jsx';
+import { CamerasTab } from './cameras.jsx';
 import { DialG } from './rack3.jsx';
 
 // pgui-dashboard.jsx — the web dashboard (paper). Tabs:
 // Dashboard · Shelf Management · Environmental · Controls
 
-const DB_TABS = ['Dashboard','Shelf Management','Batches','Environmental','Controls'];
+const DB_TABS = ['Dashboard','Shelf Management','Batches','Cameras','Environmental','Controls'];
 
 // ---------- DASHBOARD (overview + log) ----------
 function OverviewTab({ shelves, reservoir, reservoirOnline=true, reservoirFloor=20, rackStatus, lockouts=[], log, alerts, onOpenAlerts, onOpenHistory }){
@@ -348,12 +349,12 @@ function editInitial(s){
 function initialTab(){
   const h = (typeof location !== 'undefined' ? location.hash : '').replace('#','').toLowerCase();
   return { dashboard:'Dashboard', shelves:'Shelf Management', shelf:'Shelf Management',
-    environmental:'Environmental', controls:'Controls' }[h] || 'Dashboard';
+    environmental:'Environmental', controls:'Controls', batches:'Batches', cameras:'Cameras' }[h] || 'Dashboard';
 }
 
 // `auth` (live build): { SignInModal, canManage, openOperators } — swaps the
 // demo PIN sign-in for the real one and adds operator management for admins.
-function Dashboard({ batchStore, shelves, reservoir, reservoirOnline=true, rackStatus, lockouts=[], log, session, onSignIn, onSignOut, alerts=[], onAck, onAckAll, connection='online', lastSync='—', assignments, onAssign, getSeries, controls, auth, maintenance=false, onSetMaintenance, onSetEnabled, onUnassign, profiles, toast=null, onDismissToast, estop=false, latched=[], reservoirFloor=20, loadHistory, onEmergencyStop, onSafetyReset, signInRequest=0, push=null }){
+function Dashboard({ batchStore, cameraStore, shelves, reservoir, reservoirOnline=true, rackStatus, lockouts=[], log, session, onSignIn, onSignOut, alerts=[], onAck, onAckAll, connection='online', lastSync='—', assignments, onAssign, getSeries, controls, auth, maintenance=false, onSetMaintenance, onSetEnabled, onUnassign, profiles, toast=null, onDismissToast, estop=false, latched=[], reservoirFloor=20, loadHistory, onEmergencyStop, onSafetyReset, signInRequest=0, push=null }){
   const [tab, setTab] = React.useState(initialTab);
   const [assignFor, setAssignFor] = React.useState(null);
   const [showSignIn, setShowSignIn] = React.useState(false);
@@ -459,6 +460,7 @@ function Dashboard({ batchStore, shelves, reservoir, reservoirOnline=true, rackS
           role={role}/>}
         {tab==='Environmental' && <EnvironmentalTab getSeries={getSeries} shelves={effShelves}/>}
         {tab==='Batches' && <BatchesTab store={batchStore} role={role}/>}
+        {tab==='Cameras' && <CamerasTab store={cameraStore} role={role}/>}
         {tab==='Controls' && <ControlsTab role={role} controls={controls}/>}
       </div>
 

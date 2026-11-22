@@ -1,0 +1,15 @@
+[Unit]
+Description=Shelf cameras: take, measure and post pictures to the propagation controller
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+User=anelsen
+ExecStart=/usr/bin/python3 /opt/shelfwatch/shelfwatch.py --config /etc/shelfwatch.json
+Restart=always
+RestartSec=20
+StateDirectory=shelfwatch
+
+[Install]
+WantedBy=multi-user.target

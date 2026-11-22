@@ -71,13 +71,15 @@ const (
 	CatDry       = "dry"
 	CatReservoir = "reservoir"
 	CatFaults    = "faults"
+	// CatCameras: shelf-camera alerts (2026-11-21); on by default.
+	CatCameras = "cameras"
 )
 
-var Categories = []string{CatWatering, CatDry, CatReservoir, CatFaults, CatSummary}
+var Categories = []string{CatWatering, CatDry, CatReservoir, CatFaults, CatCameras, CatSummary}
 
 // DefaultPrefs: the two Austin asked for plus the reservoir; faults opt-in.
 func DefaultPrefs() map[string]bool {
-	return map[string]bool{CatWatering: true, CatDry: true, CatReservoir: true, CatFaults: false, CatSummary: true}
+	return map[string]bool{CatWatering: true, CatDry: true, CatReservoir: true, CatFaults: false, CatCameras: true, CatSummary: true}
 }
 
 func PrefsFromJSON(raw string) map[string]bool {
@@ -306,6 +308,20 @@ func (s *Service) Translate(p map[string]any) (Message, string, bool) {
 			}
 			return Message{Category: CatReservoir, Title: "Reservoir sensor offline", Body: "Pump locked out: " + text + ". Check the level sensor.", Tag: "reservoir", Urgent: true}, "reservoir_offline", true
 		}
+	case eventType == "vision_alert":
+		kind, _ := details["kind"].(string)
+		cam, _ := details["camera_key"].(string)
+		batch, _ := details["batch_code"].(string)
+		title := "Shelf camera"
+		switch kind {
+		case "plants_lost":
+			title = "Fewer plants on camera"
+		case "green_drop":
+			title = "Less green on camera"
+		case "camera_silent":
+			title = "Shelf camera silent"
+		}
+		return Message{Category: CatCameras, Title: title, Body: text, Tag: "cam-" + kind + "-" + cam + "-" + batch, URL: "/propagate/#cameras"}, "vision-" + kind + "-" + cam + "-" + batch, true
 	case eventType == "device_status_change":
 		dev, _ := details["device_key"].(string)
 		status, _ := details["status"].(string)

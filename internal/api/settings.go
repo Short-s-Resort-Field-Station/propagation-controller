@@ -57,6 +57,26 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
+		if key == "vision" {
+			// Shelf cameras: the camera box and the alert rules both read this
+			// key, so a bad value is refused rather than stored. Fields left
+			// out keep their current value.
+			v := s.visionSettings()
+			if err := json.Unmarshal(raw, &v); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid vision config: "+err.Error())
+				return
+			}
+			if err := v.validate(); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid vision config: "+err.Error())
+				return
+			}
+			body, _ := json.Marshal(v)
+			if err := s.settingsRepo.Set(key, string(body)); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			continue
+		}
 		if key == "maintenance" {
 			// Validate shape and log the transition so the event log records
 			// who suspended/resumed automation. Storage is the source of truth

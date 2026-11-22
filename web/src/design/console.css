@@ -291,6 +291,32 @@ body.console .box-panel, .box-panel { margin-top: 18px; }
   .bt-logform .bt-field.wide { grid-column: 1 / -1; }
   .bt-line { grid-template-columns: 90px 1fr; }
 }
+/* Cameras tab (2026-11-21). */
+.cm .panel { margin-bottom: 18px; }
+.cm-img { display: block; width: 100%; height: auto; border: 1px solid var(--rule); cursor: zoom-in; background: #0003; }
+.cm-noimg { border: 1.5px dashed var(--rule); padding: 28px 16px; text-align: center; font-family: "Newsreader", serif; font-style: italic; font-size: 14.5px; }
+.cm-scrub { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; margin: 12px 0 4px; }
+.cm-scrub input[type=range] { width: 100%; min-width: 0; accent-color: var(--sage-deep); }
+.cm-when, .cm-state { font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.04em; }
+.cm-state { align-self: center; }
+.cm-big { max-width: 96vw; max-height: 92vh; border: 1px solid var(--rule); cursor: zoom-out; }
+.cm-tray { border-top: 1.5px solid var(--rule); margin-top: 16px; padding-top: 14px; }
+.cm-tray-h { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
+.cm-corners { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px 16px; margin-top: 12px; }
+.cm-xy { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.cm-block { display: grid; grid-template-columns: 2fr 1fr 1fr auto; gap: 12px; align-items: end; margin: 10px 0; }
+.cm-add { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: end; margin-top: 14px; }
+.cm-addbar { margin: 14px 0 0; }
+.cm-token { flex-direction: column; align-items: flex-start; }
+.cm-token code { font-family: "JetBrains Mono", monospace; font-size: 12.5px; font-style: normal; overflow-wrap: anywhere; user-select: all; }
+.cm .ctrl-row .fx-btn { flex: none; }
+@media (max-width: 640px) {
+  .cm-corners { grid-template-columns: 1fr 1fr; }
+  .cm-block { grid-template-columns: 1fr 1fr; }
+  .cm-scrub { grid-template-columns: 1fr auto; }
+  .cm-scrub .fx-k { grid-column: 1 / -1; }
+  .cm-add { grid-template-columns: 1fr; }
+}
 /* Print: only the bench sheet, black on white, one batch never split. */
 @media print {
   body.console, body { background: #fff !important; }

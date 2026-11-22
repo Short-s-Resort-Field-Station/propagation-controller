@@ -8,7 +8,7 @@ import { PG } from './design/data.jsx';
 import { Dashboard } from './design/dashboard.jsx';
 import { useUnitState } from './live/useUnitState.js';
 import { getEnvSeries } from './live/series.js';
-import { api, onUnauthorized, exportUrl } from './live/api.js';
+import { api, onUnauthorized, exportUrl, visionImageUrl } from './live/api.js';
 import { LIGHT_OVERRIDE_MIN } from './live/useUnitState.js';
 import { LiveSignInModal, SetupModal, OperatorsModal, toDesignSession } from './live/auth-ui.jsx';
 import { usePush } from './live/push-ui.jsx';
@@ -154,6 +154,22 @@ function App() {
     exportUrls: { batches: exportUrl('batches'), log: exportUrl('log') },
     shelves: state.shelves.map((s) => ({ key: s.zoneKey, name: 'Shelf ' + Number(s.n) })),
   }), [shelfKeys]);
+  // Cameras tab: the live API, the shelves a camera can look at, and logging
+  // a camera count to a batch through the same call the Batches tab uses.
+  const cameraStore = React.useMemo(() => ({
+    status: api.vision, captures: api.visionCaptures, capture: api.visionCapture, imageUrl: visionImageUrl,
+    captureNow: api.visionCaptureNow, ackAlert: api.visionAckAlert,
+    saveCamera: api.visionSaveCamera, deleteCamera: api.visionDeleteCamera,
+    saveSettings: (vision) => api.putSettings({ vision }),
+    devices: api.visionDevices, createDevice: api.visionCreateDevice, deleteDevice: api.visionDeleteDevice,
+    batches: api.batches,
+    logCount: async (batchCode, count) => {
+      const found = ((await api.batches()).batches || []).find((b) => b.batch_code === batchCode);
+      if (!found) throw new Error('There is no batch ' + batchCode + ' to log the count to.');
+      return api.logBatch(found.id, { event: 'counted', count, note: 'Counted by the shelf camera' });
+    },
+    shelves: state.shelves.map((s) => ({ key: s.zoneKey, name: 'Shelf ' + Number(s.n) })),
+  }), [shelfKeys]);
   const alerts = allAlerts.filter((a) => !acked[a.id]);
   // 2026-11-17: an acknowledgement covers the alert that was showing. Once
   // that condition clears, forget it, so the next dry spell alerts again
@@ -245,6 +261,7 @@ function App() {
         getSeries={getSeries}
         controls={controls}
         batchStore={batchStore}
+        cameraStore={cameraStore}
         maintenance={state.maintenance}
         onSetMaintenance={actions.setMaintenance}
         onSetEnabled={actions.setShelfEnabled}
