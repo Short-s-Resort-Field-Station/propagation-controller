@@ -105,10 +105,13 @@ class Box:
         kind, _, arg = source.partition(":")
         if kind == "csi":
             c = self.csi
+            # "csi:0:flip" turns the picture 180 degrees, for a camera mounted upside down.
+            num, _, mod = arg.partition(":")
+            flip = "nvvidconv flip-method=2 ! video/x-raw(memory:NVMM) ! " if mod == "flip" else ""
             pipeline = ("nvarguscamerasrc sensor-id=%d num-buffers=%d %s ! "
-                        "video/x-raw(memory:NVMM),width=%d,height=%d,framerate=%d/1 ! "
+                        "video/x-raw(memory:NVMM),width=%d,height=%d,framerate=%d/1 ! %s"
                         "nvjpegenc quality=92 ! multifilesink location=%s" % (
-                            int(arg or 0), c["warmup_frames"], c["options"], c["width"], c["height"], c["framerate"], out))
+                            int(num or 0), c["warmup_frames"], c["options"], c["width"], c["height"], c["framerate"], flip, out))
             p = subprocess.run(["gst-launch-1.0", "-e"] + pipeline.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
             if p.returncode != 0 or not os.path.exists(out):
                 raise RuntimeError("camera %s gave no picture: %s" % (source, p.stderr.decode()[-300:]))

@@ -1,0 +1,49 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shelf 2 camera</title>
+<style>
+:root{--bg:#14161a;--panel:#1d2026;--ink:#e6e8eb;--dim:#9aa1ab;--ok:#3ecf6e;--no:#f0a23a;--line:#2c3038}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;padding:16px}
+h1{font-size:19px;margin:0 0 2px}h2{font-size:14px;margin:0 0 8px;color:var(--dim);font-weight:600}
+.sub{color:var(--dim);margin-bottom:14px}.grid{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:14px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+.p{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+img{width:100%;display:block;border-radius:4px;background:#000}
+.big{font-size:30px;font-weight:650}.row{display:flex;gap:22px;flex-wrap:wrap;align-items:baseline}
+.k{color:var(--dim);font-size:13px}table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+td,th{padding:4px 8px;border-bottom:1px solid var(--line);text-align:right}td:first-child,th:first-child{text-align:left}
+th{color:var(--dim);font-weight:600;font-size:13px}.ok{color:var(--ok)}.no{color:var(--no)}
+button{background:#2a2f38;color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
+.key span{display:inline-block;width:11px;height:11px;border-radius:2px;margin:0 5px 0 12px;vertical-align:-1px}.scroll{overflow-x:auto}
+</style>
+<h1>Shelf 2 camera</h1><div class="sub">Test view from the camera box. Not the public site.</div>
+<div class="grid">
+ <div class="p"><h2>Live picture</h2><img id="iv" data-src="/view.jpg" alt="Live camera picture"></div>
+ <div class="p"><h2>What the camera picks out (tray seen from above)</h2><img id="is" data-src="/seen.jpg" alt="Tray from above with pots and plants marked">
+  <div class="k key" style="margin-top:8px">Box: <span style="background:#00e600;margin-left:4px"></span>plant found<span style="background:#ff9600"></span>looks empty
+   &nbsp; Leaf: <span style="background:#5fe65f;margin-left:4px"></span>green or pale<span style="background:#e04fe0"></span>red or pink</div></div>
+</div>
+<div class="grid" style="margin-top:14px">
+ <div class="p"><div class="row"><div><div class="k">Pots found</div><div class="big" id="n">–</div></div>
+  <div><div class="k">With a plant</div><div class="big ok" id="w">–</div></div>
+  <div><div class="k">Look empty</div><div class="big no" id="e">–</div></div>
+  <div><div class="k">Last look</div><div id="at">–</div></div>
+  <div style="margin-left:auto"><button id="find">Find pots again</button></div></div>
+  <div class="scroll" style="margin-top:10px"><table><thead><tr><th>Pot</th><th>Plant cover</th><th>Green or pale</th><th>Red or pink</th><th>Reading</th></tr></thead><tbody id="t"></tbody></table></div></div>
+ <div class="p"><h2>From the propagation controller</h2><div id="c">Checking…</div></div>
+</div>
+<script>
+const $=id=>document.getElementById(id),pc=x=>Math.round(x*100)+'%';
+function esc(s){return String(s==null?'':s).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
+async function tick(){try{const d=await (await fetch('/data.json')).json();
+ const p=d.pots||[];$('n').textContent=p.length;$('w').textContent=d.with_plant??'–';$('e').textContent=p.length-(d.with_plant||0);$('at').textContent=d.at||'–';
+ $('t').innerHTML=p.map(x=>`<tr><td>${x.n}</td><td>${pc(x.plant)}</td><td>${pc(x.green)}</td><td>${pc(x.red)}</td><td class="${x.plant>=0.03?'ok':'no'}">${x.plant>=0.03?'plant':'looks empty'}</td></tr>`).join('');
+ const c=d.controller||{};let h='';
+ if(c.ok){h+=`<div class="row"><div><div class="k">Shelf</div><div>${esc(c.shelf)}</div></div><div><div class="k">Lights</div><div>${esc(c.lights)}</div></div><div><div class="k">Checked</div><div>${esc(c.checked)}</div></div></div>`;
+  if(c.batches.length){h+='<div class="scroll" style="margin-top:10px"><table><thead><tr><th>Batch</th><th>Species</th><th>Recorded count</th></tr></thead><tbody>'+c.batches.map(b=>`<tr><td>${esc(b.batch_code)}</td><td>${esc(b.species)}</td><td>${b.count_current??'–'}</td></tr>`).join('')+'</tbody></table></div>'}
+  else h+='<p>No batches are recorded on this shelf, so the camera has nothing to compare its count against. Add them on the Batches tab and they will appear here.</p>'}
+ else h=`<p class="no">Could not read the controller${c.error?': '+esc(c.error):''}</p>`;
+ $('c').innerHTML=h}catch(e){}}
+$('find').onclick=()=>fetch('/find',{method:'POST'});setInterval(tick,2000);tick();
+// Pictures are fetched one at a time, each after the last has arrived, so a slow link never backs up.
+for(const id of ['iv','is']){const el=$(id);const next=()=>setTimeout(()=>{el.src=el.dataset.src+'?t='+Date.now()},350);el.onload=next;el.onerror=()=>setTimeout(next,1500);next()}
+</script>
