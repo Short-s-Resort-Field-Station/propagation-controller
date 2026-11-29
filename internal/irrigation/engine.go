@@ -132,6 +132,21 @@ type ActiveCycle struct {
 	TriggerType     string    `json:"trigger_type"`
 }
 
+// No-flow defaults (Austin, 2026-11-28). On the real rack a working pump
+// takes the 5-gallon reservoir down about 20 points in its first minute and
+// the level sensor steps in 0.3-point increments, so one point separates
+// "pumping" from "not pumping" with room on both sides. The check runs once,
+// at the one-minute mark: later in a long soak the tray overflows back into
+// the reservoir and the level flattens out on a healthy pump too.
+const (
+	DefaultNoFlowAfter   = 60 * time.Second
+	DefaultNoFlowMinDrop = 1.0
+	// A reading older than this at the one-minute mark says nothing about
+	// the pump (the sensor reports every 10 s); the reservoir-offline
+	// lockout owns that case.
+	noFlowReadingMaxAge = 30 * time.Second
+)
+
 type Engine struct {
 	mgr      *devices.Manager
 	safety   *safety.Supervisor
@@ -143,6 +158,12 @@ type Engine struct {
 
 	reservoirSensorKey string
 	hub                *bus.Hub
+
+	// No-flow rule: once the pump has run noFlowAfter, the reservoir must
+	// have dropped at least noFlowMinDrop points from where the flood
+	// started, or the flood is aborted and the pump latched out.
+	noFlowAfter   time.Duration
+	noFlowMinDrop float64
 
 	mu         sync.Mutex
 	rootCtx    context.Context
@@ -167,6 +188,8 @@ func NewEngine(mgr *devices.Manager, sup *safety.Supervisor, zones *storage.Zone
 		log:                log,
 		reservoirSensorKey: reservoirSensorKey,
 		wake:               make(chan struct{}, 1),
+		noFlowAfter:        DefaultNoFlowAfter,
+		noFlowMinDrop:      DefaultNoFlowMinDrop,
 	}
 }
 
@@ -741,6 +764,9 @@ func (e *Engine) flood(ctx context.Context, zone *storage.Zone, valveCh int, zcf
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	lastRelayCheck := time.Now()
+	floodStart := time.Now()
+	startLevel := e.latestValue(e.reservoirSensorKey)
+	noFlowChecked := e.noFlowAfter <= 0 || startLevel == nil
 	for {
 		select {
 		case <-ctx.Done():
@@ -748,6 +774,12 @@ func (e *Engine) flood(ctx context.Context, zone *storage.Zone, valveCh int, zcf
 		case <-timer.C:
 			return nil
 		case <-tick.C:
+			if !noFlowChecked && time.Since(floodStart) >= e.noFlowAfter {
+				noFlowChecked = true
+				if err := e.checkPumpFlow(zone, *startLevel, floodStart); err != nil {
+					return err
+				}
+			}
 			if err := e.safety.Authorize(devices.PumpChannel, relay.On); err != nil {
 				return fmt.Errorf("safety abort: %w", err)
 			}
@@ -768,6 +800,27 @@ func (e *Engine) flood(ctx context.Context, zone *storage.Zone, valveCh int, zcf
 			}
 		}
 	}
+}
+
+// checkPumpFlow is the no-flow rule: the pump has run for noFlowAfter and the
+// reservoir should be visibly lower than when the flood began. If it is not,
+// the pump is moving no water (dead pump, lost prime, blocked or kinked line,
+// stuck valve): latch the pump out and abort. The lockout event is what
+// pushes to phones. No fresh reading taken since the pump started means no
+// verdict.
+func (e *Engine) checkPumpFlow(zone *storage.Zone, startLevel float64, floodStart time.Time) error {
+	latest, err := e.readings.Latest(e.reservoirSensorKey)
+	if err != nil || latest == nil || latest.ReadAt.Before(floodStart) ||
+		time.Since(latest.ReadAt) > noFlowReadingMaxAge {
+		return nil
+	}
+	if startLevel-latest.Value >= e.noFlowMinDrop {
+		return nil
+	}
+	reason := fmt.Sprintf("pump ran %ds on %s and the reservoir did not go down (%.1f%% at start, %.1f%% now)",
+		int(e.noFlowAfter.Seconds()), zone.Name, startLevel, latest.Value)
+	e.safety.ReportPumpNoFlow(reason)
+	return errors.New("no flow: " + reason)
 }
 
 // checkFloodRelays aborts the flood if the valve or pump no longer reads on.

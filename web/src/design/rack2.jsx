@@ -39,6 +39,12 @@ const tempText = (s)=> s.temp>0 ? `${s.temp}°F` : '—';
 // flat dial — 270° sweep, engraved ticks, target band. Two readouts:
 // needle (home plates) or marker + center-readout (shelf detail). The refined
 // marker treatment is claude-design's (v1 handoff), wired here to live bands.
+// Why a latched pump lockout latched, for the reset prompt.
+const latchWhy = (latched)=> latched.includes('pump_no_flow')
+  ? 'It latched because the pump ran for a minute and the reservoir level did not go down.'
+  : 'It latched because the pump ran past its limit.';
+const DETAIL_DIAL = 96; // shelf-detail dial G, px
+
 function DialGauge({ value, lo, hi, accent, size=82, active=true, marker=false, bg='#2A443F' }){
   const cx=size/2, cy=size/2, r=size/2-6, start=135, sweep=270;
   const pol=(deg,rr)=>{const a=deg*Math.PI/180;return [cx+rr*Math.cos(a), cy+rr*Math.sin(a)];};
@@ -213,13 +219,15 @@ function Detail2({ s, onBack, onWater, onDrain, onPurge, onCancel, onStop, water
           <div className="nm">{s.species}{s.latin ? <em className="lat"> {s.latin}</em> : null}</div>
           <div className="tg">Shelf {s.n}{s.latin ? <React.Fragment> · <em>{s.latin}</em></React.Fragment> : null}</div>
         </div>
-        {/* claude-design refined 3-dial detail (marker + centered readout),
-            wired to the live moisture / temp / EC bands. no-probe → dimmed dash. */}
+        {/* Austin, 2026-11-28: the same dial as the home plates (dial G, the
+            oxblood needle) for all three, the reading beside it. Temp spans
+            60–90 °F and EC 0–3000 µS/cm along the sweep. no-probe → no
+            needle, dimmed dash. */}
         <div className="rk2-dial3">
           <div className="rk2-dcell rk2-hold" onPointerDown={svcStart} onPointerUp={svcEnd} onPointerLeave={svcEnd} onPointerCancel={svcEnd} onContextMenu={e=>e.preventDefault()}>
             <div className="k">Soil Moisture</div>
             <div className="rk2-dwrap">
-              <DialGauge value={s.moisture} lo={s.hasRule===false?0:s.lo} hi={s.hasRule===false?0:s.hi} accent={col} size={90} marker active={s.probe} bg={dbg}/>
+              <DialG value={s.moisture} lo={s.lo} hi={s.hi} active={!!s.probe} hasBand={s.hasRule!==false} size={DETAIL_DIAL}/>
               <div className="rk2-readout">{s.probe ? <React.Fragment><b>{s.moisture}</b><small>%VWC</small></React.Fragment> : <b className="np">—</b>}</div>
             </div>
             <div className="rk2-dtgt">{s.hasRule===false ? <span className="np">Target · not set</span> : <React.Fragment>Target · <b>{s.lo}–{s.hi}%</b></React.Fragment>}</div>
@@ -227,7 +235,7 @@ function Detail2({ s, onBack, onWater, onDrain, onPurge, onCancel, onStop, water
           <div className="rk2-dcell">
             <div className="k">Root Zone Temp</div>
             <div className="rk2-dwrap">
-              <DialGauge value={tN} lo={s.tempBand?(s.tempBand[0]-60)/30*100:40} hi={s.tempBand?(s.tempBand[1]-60)/30*100:60} accent="var(--ochre-l)" size={90} marker active={s.temp>0} bg={dbg}/>
+              <DialG value={tN} lo={s.tempBand?(s.tempBand[0]-60)/30*100:0} hi={s.tempBand?(s.tempBand[1]-60)/30*100:0} active={s.temp>0} hasBand={!!s.tempBand} size={DETAIL_DIAL} unit="°F" nums={['60','75','90']} label={`${s.temp} °F`}/>
               <div className="rk2-readout">{s.temp>0 ? <React.Fragment><b>{s.temp}</b><small>°F</small></React.Fragment> : <b className="np">—</b>}</div>
             </div>
             <div className="rk2-dtgt">{s.tempBand ? <React.Fragment>Band · <b>{s.tempBand[0]}–{s.tempBand[1]}°F</b></React.Fragment> : <span className="np">Band · not set</span>}</div>
@@ -237,7 +245,7 @@ function Detail2({ s, onBack, onWater, onDrain, onPurge, onCancel, onStop, water
             <div className="rk2-dwrap">
               {/* dial spans 0–3000 µS/cm — the working range for propagation
                   substrate; the probe itself reads to 20,000. */}
-              <DialGauge value={s.ec!=null ? Math.min(100,(s.ec/3000)*100) : 0} lo={s.ecBand?(s.ecBand[0]/3000)*100:(500/3000)*100} hi={s.ecBand?(s.ecBand[1]/3000)*100:(1500/3000)*100} accent="var(--river-l)" size={90} marker active={s.ec!=null} bg={dbg}/>
+              <DialG value={s.ec!=null ? Math.min(100,(s.ec/3000)*100) : 0} lo={s.ecBand?(s.ecBand[0]/3000)*100:0} hi={s.ecBand?(s.ecBand[1]/3000)*100:0} active={s.ec!=null} hasBand={!!s.ecBand} size={DETAIL_DIAL} unit="µS" nums={['0','1.5k','3k']} label={`${s.ec} µS/cm`}/>
               <div className="rk2-readout">{s.ec!=null ? <React.Fragment><b>{s.ec}</b><small>µS/cm</small></React.Fragment> : <b className="np">—</b>}</div>
             </div>
             {/* keep µS/cm out of the caption's text-transform:uppercase — µ
@@ -499,7 +507,7 @@ function RackDisplay2({ shelves, reservoir, reservoirOnline=true, rackStatus, lo
             <div style={{fontFamily:'"Newsreader",serif',fontSize:15,lineHeight:1.5,marginBottom:18}}>
               {estop
                 ? 'Clears the emergency stop. Automation resumes.'
-                : 'Clears the latched lockout (' + latched.join(', ').replace(/_/g,' ') + '). It latched because the pump ran past its limit. Look at the pump, the tray and the reservoir first.'}
+                : 'Clears the latched lockout (' + latched.join(', ').replace(/_/g,' ') + '). ' + latchWhy(latched) + ' Look at the pump, the tray and the reservoir first.'}
             </div>
             <div style={{display:'flex',gap:10,justifyContent:'center'}}>
               <button className="rk2-plaque" style={{justifyContent:'center'}} onClick={()=>setResetAsk(false)}>Cancel</button>

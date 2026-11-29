@@ -58,7 +58,10 @@ function Chip({ status, text, style }) {
 // band as a filled sage sector at the rim, and a lollipop needle in oxblood.
 // Out of band the face (bezel, ticks, numerals, unit) turns ochre; needle and
 // band do not change. No probe: no needle, faint hollow hub, no band.
-function DialG({ value, lo, hi, active = true, hasBand = true, size = 92, unit = 'VWC' }) {
+// value / lo / hi are always 0–100 along the sweep; a dial for another
+// quantity (temperature, EC on the shelf detail) passes its own numerals for
+// the 0 / 50 / 100 positions and its own spoken label.
+function DialG({ value, lo, hi, active = true, hasBand = true, size = 92, unit = 'VWC', nums: numLabels = ['0', '50', '100'], label }) {
   const cx = size / 2, cy = size / 2, r = size / 2 - 5, start = 135, sweep = 270, sc = size / 84;
   const pol = (deg, rr) => [cx + rr * Math.cos(deg * Math.PI / 180), cy + rr * Math.sin(deg * Math.PI / 180)];
   const arc = (d0, d1, rr) => { const [x0, y0] = pol(d0, rr), [x1, y1] = pol(d1, rr); return `M${x0.toFixed(1)} ${y0.toFixed(1)} A${rr.toFixed(1)} ${rr.toFixed(1)} 0 ${(d1 - d0) > 180 ? 1 : 0} 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`; };
@@ -79,7 +82,7 @@ function DialG({ value, lo, hi, active = true, hasBand = true, size = 92, unit =
     const [x1, y1] = pol(deg, r - 3 * sc), [x2, y2] = pol(deg, r - (major ? 10 : 6) * sc);
     ticks.push(<line key={i} x1={x1.toFixed(1)} y1={y1.toFixed(1)} x2={x2.toFixed(1)} y2={y2.toFixed(1)} stroke={major ? FI : FL} strokeWidth={((major ? 1.3 : 0.7) * sc).toFixed(2)} opacity={out && !major ? 0.6 : 1}/>);
   }
-  const nums = [[0, '0'], [50, '50'], [100, '100']].map(([t, lab]) => { const [x, y] = pol(start + sweep * t / 100, r - 16 * sc); return <text key={t} x={x.toFixed(1)} y={(y + 2.6 * sc).toFixed(1)} textAnchor="middle" fontFamily="Zilla Slab, serif" fontWeight="700" fontSize={(7.5 * sc).toFixed(1)} fill={FD}>{lab}</text>; });
+  const nums = [[0, numLabels[0]], [50, numLabels[1]], [100, numLabels[2]]].map(([t, lab]) => { const [x, y] = pol(start + sweep * t / 100, r - 16 * sc); return <text key={t} x={x.toFixed(1)} y={(y + 2.6 * sc).toFixed(1)} textAnchor="middle" fontFamily="Zilla Slab, serif" fontWeight="700" fontSize={(7.5 * sc).toFixed(1)} fill={FD}>{lab}</text>; });
   let band = null;
   if (active && hasBand) {
     const a0 = start + sweep * lo / 100, a1 = start + sweep * hi / 100, ro = r - 0.6 * sc, ri = r - 7.5 * sc;
@@ -100,7 +103,7 @@ function DialG({ value, lo, hi, active = true, hasBand = true, size = 92, unit =
     );
   }
   return (
-    <svg className="rk3-dial" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-label={active ? `${v} % ${unit}` : 'no probe'}>
+    <svg className="rk3-dial" width={size} height={size} viewBox={`0 0 ${size} ${size}`} aria-label={active ? (label || `${v} % ${unit}`) : 'no probe'}>
       <path d={arc(start, start + sweep, r)} fill="none" stroke={FL} strokeWidth={(1.2 * sc).toFixed(2)}/>
       <path d={arc(start, start + sweep, r - 3 * sc)} fill="none" stroke={FS} strokeWidth={(0.8 * sc).toFixed(2)}/>
       {band}{ticks}{nums}

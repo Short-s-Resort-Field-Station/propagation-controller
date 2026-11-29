@@ -65,6 +65,7 @@ const (
 	LockoutReservoirLow     = "reservoir_low"
 	LockoutReservoirOffline = "reservoir_sensor_offline"
 	LockoutPumpMaxRuntime   = "pump_max_runtime"
+	LockoutPumpNoFlow       = "pump_no_flow"
 )
 
 // stateKey is the settings row holding the latched state that must survive
@@ -330,6 +331,14 @@ func (s *Supervisor) SetPumpExpected(on bool) {
 		s.pumpOnSince = nil
 		s.mu.Unlock()
 	}
+}
+
+// ReportPumpNoFlow latches the pump out after the irrigation engine ran it
+// and the reservoir level never moved (Austin, 2026-11-28: "something is
+// wrong with the pump"). Manual clear, like the max-runtime lockout: a pump
+// that moves no water gets looked at before automation runs it dry again.
+func (s *Supervisor) ReportPumpNoFlow(reason string) {
+	s.setLockout(LockoutPumpNoFlow, reason, false)
 }
 
 // Authorize is consulted before any relay command is executed. Turning

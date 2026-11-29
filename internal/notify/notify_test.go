@@ -106,6 +106,7 @@ func TestTranslateCategories(t *testing.T) {
 		{"moisture_trigger_blocked", map[string]any{"zone": "zone_2"}, CatDry, "Shelf 2 below band · not watering", true},
 		{"safety_lockout", map[string]any{"lockout": "reservoir_low"}, CatReservoir, "Reservoir empty", true},
 		{"safety_lockout_cleared", map[string]any{"lockout": "reservoir_low"}, CatReservoir, "Reservoir refilled", true},
+		{"safety_lockout", map[string]any{"lockout": "pump_no_flow"}, CatReservoir, "Pump not moving water", true},
 		{"safety_lockout", map[string]any{"lockout": "emergency_stop"}, "", "", false},
 		{"device_status_change", map[string]any{"device_key": "soil_zone_2", "status": "offline"}, CatFaults, "Sensor offline", true},
 		{"user_signed_in", nil, "", "", false},

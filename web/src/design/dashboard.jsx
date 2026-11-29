@@ -472,7 +472,7 @@ function Dashboard({ batchStore, shelves, reservoir, reservoirOnline=true, rackS
         body={estop
           ? 'Clear the emergency stop? Automation resumes.'+(latched.length?' The latched lockout ('+latchedText+') is cleared too.':'')+' A lockout that tracks a live condition, like a low reservoir, stays until the condition clears.'
           : latched.length
-            ? 'Clear the latched lockout ('+latchedText+')? It latched because the pump ran past its limit. Look at the pump, the tray and the reservoir before you reset.'
+            ? 'Clear the latched lockout ('+latchedText+')? '+(latched.includes('pump_no_flow')?'It latched because the pump ran for a minute and the reservoir level did not go down.':'It latched because the pump ran past its limit.')+' Look at the pump, the tray and the reservoir before you reset.'
             : 'Stop everything now? Pump, valves and lighting are switched off and held off until a Grower or Steward resets safety.'}
         confirmLabel={needsReset?'Reset':'E-STOP'} danger={!needsReset}
         onCancel={()=>setShowEstop(false)}

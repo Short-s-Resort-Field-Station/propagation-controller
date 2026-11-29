@@ -740,3 +740,73 @@ func TestSeedDefaultsLinksEveryShelfToItsOwnProbe(t *testing.T) {
 		}
 	}
 }
+
+// TestPumpNoFlowShutsOffAndLatches: the pump runs past the no-flow mark and
+// the reservoir has not gone down (Austin, 2026-11-28). The pump must stop,
+// the cycle abort, and a manual-clear lockout hold the pump off until a
+// person resets it.
+func TestPumpNoFlowShutsOffAndLatches(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 10, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	// The sensor keeps reporting, and the level has not moved.
+	time.Sleep(100 * time.Millisecond)
+	f.insertLevel(t, 80)
+
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 5*time.Second)
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "no flow") {
+		t.Errorf("abort reason = %v, want no flow", cycle.AbortReason)
+	}
+	if f.relayState(t, devices.PumpChannel) != relay.Off {
+		t.Error("pump still on after no-flow abort")
+	}
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err == nil ||
+		!strings.Contains(err.Error(), safety.LockoutPumpNoFlow) {
+		t.Errorf("pump not latched out after no-flow: %v", err)
+	}
+	if !f.hasEvent(t, "safety_lockout") {
+		t.Error("no safety_lockout event (this is what pushes to phones)")
+	}
+	// Latched: it does not clear itself, and a new watering is refused.
+	time.Sleep(100 * time.Millisecond)
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err == nil {
+		t.Error("no-flow lockout cleared itself")
+	}
+	if err := f.sup.Reset("test"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err != nil {
+		t.Errorf("pump still locked after reset: %v", err)
+	}
+}
+
+// TestPumpFlowPassesNoFlowCheck: the reservoir drops as it should, so the
+// flood runs to its end.
+func TestPumpFlowPassesNoFlowCheck(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	f.insertLevel(t, 70)
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err != nil {
+		t.Errorf("pump locked out on a healthy flood: %v", err)
+	}
+}
+
+// TestNoFlowNeedsAFreshReading: no reading since the pump started means no
+// verdict on the pump; the flood carries on.
+func TestNoFlowNeedsAFreshReading(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+}

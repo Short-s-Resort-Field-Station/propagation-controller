@@ -606,8 +606,8 @@
   .rk2-dcell{border:1.5px solid var(--sline);border-radius:4px;display:flex;flex-direction:column;align-items:center;padding:8px 10px 0;text-align:center}
   .rk2-dcell .k{font-size:12px;letter-spacing:0.18em;text-transform:uppercase;color:var(--sdim);display:flex;align-items:center;gap:9px}
   .rk2-dcell .k::before,.rk2-dcell .k::after{content:"";width:13px;height:1px;background:var(--sline)}
-  .rk2-dwrap{position:relative;margin:3px 0 1px;display:flex;align-items:center;justify-content:center}
-  .rk2-readout{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;pointer-events:none}
+  .rk2-dwrap{position:relative;margin:3px 0 1px;display:flex;align-items:center;justify-content:center;gap:12px}
+  .rk2-readout{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;pointer-events:none;min-width:62px}
   .rk2-readout b{font-family:"Zilla Slab",serif;font-weight:900;font-size:34px;line-height:0.86;color:var(--sink)}
   .rk2-readout b.np{font-size:24px;color:var(--sfaint)}
   .rk2-readout small{font-family:"JetBrains Mono",monospace;font-size:11px;letter-spacing:0.06em;color:var(--sdim);margin-top:3px}

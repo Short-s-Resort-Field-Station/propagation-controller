@@ -295,6 +295,11 @@ func (s *Service) Translate(p map[string]any) (Message, string, bool) {
 				return Message{Category: CatReservoir, Title: "Reservoir refilled", Body: "Level is back above the cutoff; watering can resume.", Tag: "reservoir"}, "reservoir_low_cleared", true
 			}
 			return Message{Category: CatReservoir, Title: "Reservoir empty", Body: "Pump locked out: " + text + ". Refill the reservoir.", Tag: "reservoir", Urgent: true}, "reservoir_low", true
+		case "pump_no_flow":
+			if cleared {
+				return Message{Category: CatReservoir, Title: "Pump lockout reset", Body: "The no-flow lockout was cleared; watering can resume.", Tag: "pump"}, "pump_no_flow_cleared", true
+			}
+			return Message{Category: CatReservoir, Title: "Pump not moving water", Body: "Pump shut off and locked out: " + text + ". Check the pump and the line, then reset.", Tag: "pump", Urgent: true}, "pump_no_flow", true
 		case "reservoir_sensor_offline":
 			if cleared {
 				return Message{Category: CatReservoir, Title: "Reservoir sensor back", Body: "The level sensor is reporting again; watering can resume.", Tag: "reservoir"}, "reservoir_offline_cleared", true
