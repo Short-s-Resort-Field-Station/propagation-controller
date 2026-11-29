@@ -102,12 +102,12 @@ camera is `[left, top, right, bottom]` as fractions of the frame, in
 
 The record is kept so the Piconium is never loaded (Austin, 2026-11-28):
 
-- Controller: a still per camera every 30 minutes while the lights are on
-  (about 20 a day), every one kept for `keep_days` (14), then one a day. About
-  8 MB a day for two cameras, a rolling ~110 MB. Measuring happens on the
-  camera box.
-- Camera box: a full-size picture every 10 minutes while the lights are on,
-  under `/var/lib/shelfwatch/archive/<camera>/<date>/`, kept for a year.
+- Controller: four stills a day per camera (every 150 minutes while the
+  lights are on: about 07:30, 10:00, 12:30, 15:00), every one kept for
+  `keep_days` (14), then one a day. About 2 MB a day for two cameras.
+  Measuring happens on the camera box.
+- Camera box: a full-size copy of each of those stills under
+  `/var/lib/shelfwatch/archive/<camera>/<date>/`, kept for a year.
 
 
 Pictures are JPEGs under `<data-dir>/vision/<camera>/<date>/`. Every picture

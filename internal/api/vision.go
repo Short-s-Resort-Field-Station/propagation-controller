@@ -49,11 +49,13 @@ type visionSettings struct {
 }
 
 func defaultVisionSettings() visionSettings {
-	// A still every 30 minutes while the lights are on, every one kept for 14
-	// days, then one a day per camera (Austin, 2026-11-28: a record, without
-	// overloading the Piconium). Measuring happens on the camera box.
-	return visionSettings{Enabled: true, IntervalMinutes: 30, OnlyWhenLit: true, KeepDays: 14,
-		PlantsLostAlert: 2, GreenDropPct: 30, SilentMinutes: 90}
+	// Four stills a day: one every 150 minutes while the lights are on
+	// (07:30-17:05 gives about 07:30, 10:00, 12:30, 15:00). Austin,
+	// 2026-11-28: "We could probably get by with 4/day." Every one kept for 14
+	// days, then one a day per camera. Measuring happens on the camera box.
+	// Silence is judged over six hours: two missed stills.
+	return visionSettings{Enabled: true, IntervalMinutes: 150, OnlyWhenLit: true, KeepDays: 14,
+		PlantsLostAlert: 2, GreenDropPct: 30, SilentMinutes: 360}
 }
 
 func (v visionSettings) validate() error {

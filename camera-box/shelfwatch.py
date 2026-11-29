@@ -13,9 +13,9 @@ numpy and OpenCV, so with any "usb" cameras configured shelfwatch runs from
 
 USB cameras also feed the live view: a small copy of each tray is pushed to
 the controller every couple of seconds while someone is watching it there,
-and every idle_seconds otherwise. Each timed still is also kept at full size
-on this box (archive_dir), so the long record lives here, not on the
-controller.
+and every idle_seconds otherwise. Each timed still (four a day by default,
+set on the Cameras tab) is also kept at full size on this box (archive_dir),
+so the long record lives here, not on the controller.
 
     shelfwatch.py --config /etc/shelfwatch.json          run forever
     shelfwatch.py --config /etc/shelfwatch.json --once   one pass, then exit
@@ -72,9 +72,7 @@ class Box:
         self.live_fast = float(live.get("fast_seconds", 2))
         self.live_idle = float(live.get("idle_seconds", 10))
         self.archive_dir = cfg.get("archive_dir", os.path.join(self.work, "archive"))
-        self.archive_minutes = float(cfg.get("archive_minutes", 10))
         self.archive_days = int(cfg.get("archive_days", 365))
-        self.archived = {}
         self.usb = {}
         if cfg.get("usb"):
             import usbcam  # numpy + OpenCV; only needed for USB cameras
@@ -153,29 +151,19 @@ class Box:
 
     # ---- the record on this box ----------------------------------------------
 
-    def archive(self, now):
-        """Keep a full-size picture of each USB camera every archive_minutes
-        while the lights are on, under archive_dir/<camera>/<date>/, and drop
-        days older than archive_days."""
-        for key, cam in self.usb.items():
-            last = self.archived.get(key, 0)
-            if time.time() - last < self.archive_minutes * 60 - POLL_SECONDS / 2:
-                continue
-            jpeg = cam.jpeg(quality=92)
-            if not jpeg:
-                continue
-            local = time.localtime()
-            d = os.path.join(self.archive_dir, key, time.strftime("%Y-%m-%d", local))
-            os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, time.strftime("%H%M%S", local) + ".jpg"), "wb") as f:
-                f.write(jpeg)
-            self.archived[key] = time.time()
+    def archive(self, key, jpeg_path):
+        """Keep a full-size copy of each timed still under
+        archive_dir/<camera>/<date>/ and drop days older than archive_days.
+        The controller keeps smaller copies; the long record lives here."""
+        local = time.localtime()
+        d = os.path.join(self.archive_dir, key, time.strftime("%Y-%m-%d", local))
+        os.makedirs(d, exist_ok=True)
+        shutil.copyfile(jpeg_path, os.path.join(d, time.strftime("%H%M%S", local) + ".jpg"))
         cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - self.archive_days * 86400))
-        for key in self.usb:
-            base = os.path.join(self.archive_dir, key)
-            for day in (os.listdir(base) if os.path.isdir(base) else []):
-                if day < cutoff:
-                    shutil.rmtree(os.path.join(base, day), ignore_errors=True)
+        base = os.path.join(self.archive_dir, key)
+        for day in os.listdir(base):
+            if day < cutoff:
+                shutil.rmtree(os.path.join(base, day), ignore_errors=True)
 
     # ---- taking a picture ---------------------------------------------------
 
@@ -228,7 +216,12 @@ class Box:
         layout_name = key + ".layout.json"
         json.dump(cam.get("layout") or {"trays": []}, open(os.path.join(self.work, layout_name), "w"))
         taken = utc_now()
-        self.take(key, self.sources[key], layout_name)
+        shot = self.take(key, self.sources[key], layout_name)
+        if self.sources[key] == "usb":
+            try:
+                self.archive(key, shot)
+            except Exception as e:
+                log("could not archive", key, str(e))
         self.container("--image", "/work/" + key + ".jpg", "--layout", "/work/" + layout_name,
                        "--out", "/work/" + key + ".result.json", "--upload", "/work/" + key + ".upload.jpg")
         result = json.load(open(os.path.join(self.work, key + ".result.json")))
@@ -258,11 +251,7 @@ class Box:
         cfg = self.get_config()
         now = utc_now()
         done = 0
-        if self.usb and cfg.get("enabled") and (cfg.get("lights_on") or not cfg.get("only_when_lit")):
-            try:
-                self.archive(now)
-            except Exception as e:
-                log("could not archive:", str(e))
+
         for cam in cfg.get("cameras", []):
             key = cam["camera_key"]
             if key not in self.sources or not cam.get("enabled"):

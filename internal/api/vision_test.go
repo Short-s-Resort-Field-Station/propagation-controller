@@ -361,10 +361,10 @@ func TestVisionSilentCamera(t *testing.T) {
 	s, h := newVisionServer(t)
 	token := setupCamera(t, h)
 	// The lights are not wired in this test, so judge silence regardless of them.
-	if w := doJSON(h, "PUT", "/settings", rack, `{"vision":{"only_when_lit":false,"silent_minutes":60}}`); w.Code != 200 {
+	if w := doJSON(h, "PUT", "/settings", rack, `{"vision":{"only_when_lit":false,"interval_minutes":30,"silent_minutes":60}}`); w.Code != 200 {
 		t.Fatalf("settings: %d %s", w.Code, w.Body.String())
 	}
-	if got := s.visionSettings(); got.IntervalMinutes != 30 || got.SilentMinutes != 60 || got.OnlyWhenLit {
+	if got := s.visionSettings(); got.IntervalMinutes != 30 || got.SilentMinutes != 60 || got.KeepDays != 14 || got.OnlyWhenLit {
 		t.Fatalf("a partial settings update must keep the other fields, got %+v", got)
 	}
 	if w := doJSON(h, "PUT", "/settings", rack, `{"vision":{"interval_minutes":1}}`); w.Code != http.StatusBadRequest {
