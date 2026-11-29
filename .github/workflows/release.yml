@@ -3,9 +3,13 @@
 # updater (deploy/update/) polls the latest release, verifies SHA256SUMS and
 # runs install.sh. Tests gate the release: a red suite publishes nothing.
 name: release
+#
+# The private twin repo's "testing" branch builds the same way, tagged
+# test-<sha> (Austin, 2026-11-28: a testing branch the Piconium runs). The
+# unit's /etc/propagation-controller/update.json picks which it follows.
 on:
   push:
-    branches: [main]
+    branches: [main, testing]
   workflow_dispatch:
 permissions:
   contents: write
@@ -44,7 +48,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          TAG="build-${SHA}"
+          PREFIX=build
+          [ "${GITHUB_REF_NAME}" = "testing" ] && PREFIX=test
+          TAG="${PREFIX}-${SHA}"
           gh release view "$TAG" >/dev/null 2>&1 && gh release delete "$TAG" --yes --cleanup-tag || true
           gh release create "$TAG" out/* \
             --title "build ${SHA}" \

@@ -2,22 +2,33 @@
 """Self-updater for Propagation Unit 01 (2026-11-15).
 
 Runs from a root systemd timer every ten minutes. Looks at the newest GitHub
-release (built and tested by .github/workflows/release.yml on every push to
-main), compares its tag to the build stamp the running daemon reports, and if
+release on its channel (built and tested by .github/workflows/release.yml),
+compares its tag to the build stamp the running daemon reports, and if
 they differ: waits for an idle rack, downloads the assets, verifies SHA256SUMS,
 keeps the previous binaries as *.prev, runs install.sh, and checks health
 afterwards. Anything unexpected logs and exits; the next tick tries again.
 
+Channels (2026-11-28, Austin: "Lets set up a testing branch. and keep the
+piconium on it"). By default the unit follows the public main builds
+(tags build-<sha>). /etc/propagation-controller/update.json can point it at
+another repo and tag prefix instead, e.g. the private testing branch:
+
+    {"repo": "Short-s-Resort-Field-Station/propagation-controller-shelf-vision",
+     "prefix": "test"}
+
+A private repo needs a read-only token in /etc/propagation-controller/
+update.token (root-only). The newest release whose tag is <prefix>-<sha> wins.
+
 Standard library only: the unit has no curl and no git.
 """
-import hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.request
+import hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request
 
-REPO = "Short-s-Resort-Field-Station/propagation-controller"
-API = f"https://api.github.com/repos/{REPO}/releases/latest"
+PUBLIC_REPO = "Short-s-Resort-Field-Station/propagation-controller"
+CHANNEL_FILE = "/etc/propagation-controller/update.json"
+TOKEN_FILE = "/etc/propagation-controller/update.token"
 LOCAL = "http://localhost/api/v1"
 OPT = "/opt/propagation-controller"
 ASSETS = ("propagationd-linux-amd64", "propagation-watchdog-linux-amd64", "deploy.tar.gz", "SHA256SUMS")
-TAG_RE = re.compile(r"^build-([0-9a-f]{7,40})$")
 LOCK = "/run/propagation-update.lock"
 
 
@@ -25,10 +36,67 @@ def log(msg):
     print(msg, flush=True)
 
 
-def fetch(url, timeout=60):
-    req = urllib.request.Request(url, headers={"User-Agent": "propagation-update/1", "Accept": "application/vnd.github+json"})
+def channel():
+    """(repo, tag prefix, token or ""). Defaults: public main builds."""
+    repo, prefix = PUBLIC_REPO, "build"
+    try:
+        c = json.load(open(CHANNEL_FILE))
+        repo = c.get("repo") or repo
+        prefix = c.get("prefix") or prefix
+    except (OSError, ValueError):
+        pass
+    token = ""
+    try:
+        token = open(TOKEN_FILE).read().strip()
+    except OSError:
+        pass
+    return repo, prefix, token
+
+
+REPO, PREFIX, TOKEN = channel()
+TAG_RE = re.compile(r"^" + re.escape(PREFIX) + r"-([0-9a-f]{7,40})$")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch(url, timeout=60, accept="application/vnd.github+json", auth=True):
+    headers = {"User-Agent": "propagation-update/1", "Accept": accept}
+    if TOKEN and auth:
+        headers["Authorization"] = "Bearer " + TOKEN
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
+
+
+def fetch_asset(asset, timeout=300):
+    """A release file. Public: its download link. Private: the API asset URL
+    with the token, which answers with a redirect to signed storage; that
+    second request must go WITHOUT the token (the storage refuses two kinds
+    of authorisation at once)."""
+    if not TOKEN:
+        return fetch(asset["browser_download_url"], timeout=timeout, accept="application/octet-stream")
+    req = urllib.request.Request(asset["url"], headers={"User-Agent": "propagation-update/1",
+                                                        "Accept": "application/octet-stream",
+                                                        "Authorization": "Bearer " + TOKEN})
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+            return fetch(e.headers["Location"], timeout=timeout, accept="application/octet-stream", auth=False)
+        raise
+
+
+def newest_release():
+    """The newest release on this channel's repo whose tag fits the prefix."""
+    for rel in json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases?per_page=30")):
+        if not rel.get("draft") and TAG_RE.match(rel.get("tag_name", "")):
+            return rel
+    return None
 
 
 def running_build():
@@ -57,16 +125,16 @@ def main():
     if os.path.exists(LOCK) and time.time() - os.path.getmtime(LOCK) < 1800:
         log("another update is in progress; exiting")
         return 0
-    rel = json.loads(fetch(API))
+    rel = newest_release()
+    if rel is None:
+        log(f"no {PREFIX}-<sha> release on {REPO}; nothing to do")
+        return 0
     tag = rel.get("tag_name", "")
     m = TAG_RE.match(tag)
-    if not m:
-        log(f"latest release tag {tag!r} is not a build tag; nothing to do")
-        return 0
     want = m.group(1)
     have, status = running_build()
     have_sha = have.split("-")[0]
-    log(f"release {tag}; running build {have or '(unknown)'} (health {status})")
+    log(f"channel {REPO} ({PREFIX}); release {tag}; running build {have or '(unknown)'} (health {status})")
     if have_sha and (have_sha.startswith(want) or want.startswith(have_sha)):
         log("already on this build")
         return 0
@@ -75,7 +143,7 @@ def main():
         return 0
     if not rack_idle():
         return 0
-    assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+    assets = {a["name"]: a for a in rel.get("assets", [])}
     missing = [n for n in ASSETS if n not in assets]
     if missing:
         log(f"release is missing assets {missing}; skipping")
@@ -84,7 +152,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="propagation-update-") as tmp:
             for name in ASSETS:
-                data = fetch(assets[name], timeout=300)
+                data = fetch_asset(assets[name], timeout=300)
                 open(os.path.join(tmp, name), "wb").write(data)
             sums = {}
             for line in open(os.path.join(tmp, "SHA256SUMS")):
