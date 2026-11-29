@@ -178,7 +178,7 @@ function ShelfActions({ list, canManual, onWater, onDrain, onPurge, onStop }){
           const purgeSec = x.raw && x.raw.purgeSec ? x.raw.purgeSec : 0;
           return (
             <div className="ctrl-row" key={x.n}>
-              <div className="cl"><b className="ctrl-shelfno">{x.n}</b> {x.species || 'Unassigned'}{x.latin ? <em className="ctrl-sp"> {x.latin}</em> : null}<small>{now}{x.status ? ' · '+x.status : ''}{!x.active ? ' · disabled' : ''}</small></div>
+              <div className="cl"><b className="ctrl-shelfno">{x.n}</b> {x.species || 'Unassigned'}{x.speciesMore && x.speciesMore.length ? ' + ' + x.speciesMore.length + ' more' : ''}{x.latin ? <em className="ctrl-sp"> {x.latin}</em> : null}<small>{now}{x.status ? ' · '+x.status : ''}{!x.active ? ' · disabled' : ''}</small></div>
               <div className="ctrl-btns">
                 <button className="fx-btn" disabled={!canManual || waiting || !x.active} onClick={()=>setConfirm(x.n)}>Water now</button>
                 <button className="fx-btn" disabled={!canManual || waiting || !x.active || !purgeSec} title={purgeSec ? `Valve open ${purgeSec} s, pump off` : 'Purge is off for this shelf'} onClick={()=>onPurge && onPurge(x.n)}>Purge</button>

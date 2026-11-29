@@ -2,8 +2,10 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -87,6 +89,9 @@ type zonePatch struct {
 	SpeciesLatin      *string  `json:"species_latin"`
 	Species2          *string  `json:"species2"`
 	Species2Latin     *string  `json:"species2_latin"`
+	// The whole species list (2026-11-28). When sent it replaces the shelf's
+	// species; an empty list clears them.
+	SpeciesList *[]irrigation.SpeciesEntry `json:"species_list"`
 	// change 3 (species profiles): monitoring-only EC/temp target ranges +
 	// applied-profile linkage. A range field set to 0 clears that bound.
 	ECMin       *float64 `json:"ec_min"`
@@ -180,17 +185,34 @@ func (s *Server) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 			cfg.TargetMoisture = p.TargetMoisture
 		}
 	}
-	if p.Species != nil {
-		cfg.Species = *p.Species
-	}
-	if p.SpeciesLatin != nil {
-		cfg.SpeciesLatin = *p.SpeciesLatin
-	}
-	if p.Species2 != nil {
-		cfg.Species2 = *p.Species2 // empty string clears the second specimen
-	}
-	if p.Species2Latin != nil {
-		cfg.Species2Latin = *p.Species2Latin
+	if p.SpeciesList != nil {
+		list, err := cleanSpeciesList(*p.SpeciesList)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg.SetSpecies(list)
+	} else if p.Species != nil || p.SpeciesLatin != nil || p.Species2 != nil || p.Species2Latin != nil {
+		// An older client setting the two slots: change those two, keep any
+		// further species after them.
+		list := cfg.AllSpecies()
+		for len(list) < 2 {
+			list = append(list, irrigation.SpeciesEntry{})
+		}
+		if p.Species != nil {
+			list[0].Name = *p.Species
+		}
+		if p.SpeciesLatin != nil {
+			list[0].Latin = *p.SpeciesLatin
+		}
+		if p.Species2 != nil {
+			list[1].Name = *p.Species2 // empty string clears the second specimen
+		}
+		if p.Species2Latin != nil {
+			list[1].Latin = *p.Species2Latin
+		}
+		clean, _ := cleanSpeciesList(list)
+		cfg.SetSpecies(clean)
 	}
 	// change 3: EC/temp target ranges (monitoring only). A 0 (or negative)
 	// bound clears it, so a range can be removed as well as set.
@@ -230,6 +252,27 @@ func (s *Server) handlePatchZone(w http.ResponseWriter, r *http.Request) {
 	}
 	s.eventLog.Info("zone_config_updated", "irrigation zone "+zone.ZoneKey+" updated", "api", nil)
 	writeJSON(w, http.StatusOK, s.zoneView(*zone))
+}
+
+// cleanSpeciesList trims names, drops blanks and repeats, and bounds the list.
+func cleanSpeciesList(in []irrigation.SpeciesEntry) ([]irrigation.SpeciesEntry, error) {
+	out := []irrigation.SpeciesEntry{}
+	seen := map[string]bool{}
+	for _, e := range in {
+		e.Name, e.Latin = strings.TrimSpace(e.Name), strings.TrimSpace(e.Latin)
+		if e.Name == "" || seen[strings.ToLower(e.Name)] {
+			continue
+		}
+		if len(e.Name) > 80 || len(e.Latin) > 120 {
+			return nil, fmt.Errorf("species name %q is too long", e.Name)
+		}
+		seen[strings.ToLower(e.Name)] = true
+		out = append(out, e)
+	}
+	if len(out) > irrigation.MaxShelfSpecies {
+		return nil, fmt.Errorf("a shelf can list at most %d species", irrigation.MaxShelfSpecies)
+	}
+	return out, nil
 }
 
 func (s *Server) handleRunZone(w http.ResponseWriter, r *http.Request) {

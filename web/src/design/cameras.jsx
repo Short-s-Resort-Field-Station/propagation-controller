@@ -448,6 +448,9 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
               {' '}{edit.filter((x) => x.state !== 'rejected').length} kept · {edit.filter((x) => x.species).length} named · {edit.filter((x) => x.state === 'rejected').length} rejected · {edit.filter((x) => x.state === 'added').length} drawn</div>
             <div className="cm-acts">
               <button className="fx-btn primary" disabled={saving} onClick={save}>Save</button>
+              {/* Austin, 2026-11-28: one button that deletes only the red ✕ boxes. */}
+              <button className="fx-btn" disabled={saving || !edit.some((x) => x.state === 'rejected')}
+                onClick={() => setEdit((list) => list.filter((x) => x.state !== 'rejected'))}>Delete ✕ boxes</button>
               <button className="fx-btn" disabled={saving} onClick={() => setEdit(null)}>Cancel</button>
             </div>
           </div>

@@ -4,13 +4,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"propagation-controller/internal/assess"
+	"propagation-controller/internal/irrigation"
 	"propagation-controller/internal/storage"
 )
 
@@ -176,5 +179,33 @@ func TestTrainingSet(t *testing.T) {
 	}
 	if files["labels/2.txt"] != "1 0.20000 0.20000 0.20000 0.20000\n0 0.55000 0.55000 0.10000 0.10000\n" {
 		t.Errorf("labels: %q", files["labels/2.txt"])
+	}
+}
+
+// TestNamePlantsManySpecies: with one grass among several shrubs the grass
+// is still picked out by shape, and a broad plant says which shrubs it could be.
+func TestNamePlantsManySpecies(t *testing.T) {
+	cands := []shelfSpecies{{Name: "Texas Mountain Laurel", Category: "shrub"}, {Name: "Chickasaw Plum", Category: "wildlife"},
+		{Name: "Agarita", Category: "shrub"}, {Name: "Inland Sea Oats", Category: "grass"}}
+	got := namePlants(cands, []visionPlant{{Elong: f(6), Fill: f(0.2)}, {Elong: f(1.1), Fill: f(0.5)}})
+	if got[0].Species != "Inland Sea Oats" {
+		t.Errorf("grass not picked out: %+v", got[0])
+	}
+	if got[1].Species != "" || !strings.Contains(got[1].Why, "Agarita") {
+		t.Errorf("a broad plant among three shrubs must stay unsure and list them: %+v", got[1])
+	}
+}
+
+func TestCleanSpeciesList(t *testing.T) {
+	got, err := cleanSpeciesList([]irrigation.SpeciesEntry{{Name: " Agarita "}, {Name: ""}, {Name: "agarita"}, {Name: "Chickasaw Plum", Latin: "Prunus angustifolia"}})
+	if err != nil || len(got) != 2 || got[0].Name != "Agarita" || got[1].Latin != "Prunus angustifolia" {
+		t.Fatalf("clean: %+v %v", got, err)
+	}
+	long := make([]irrigation.SpeciesEntry, irrigation.MaxShelfSpecies+1)
+	for i := range long {
+		long[i].Name = fmt.Sprintf("Species %d", i)
+	}
+	if _, err := cleanSpeciesList(long); err == nil {
+		t.Error("too many species should be refused")
 	}
 }

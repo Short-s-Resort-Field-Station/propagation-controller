@@ -13,6 +13,30 @@ import { DialG } from './rack3.jsx';
 const DB_TABS = ['Dashboard','Shelf Management','Batches','Cameras','Environmental','Controls'];
 
 // ---------- DASHBOARD (overview + log) ----------
+// A shelf's species on the website and phone (2026-11-28): the first two,
+// then "+ N others" opening the rest. The touch panel shows only two.
+function SpeciesLine({ s, className = 'nm' }){
+  const [open, setOpen] = React.useState(false);
+  const more = s.speciesMore || [];
+  return (
+    <div className={className}>
+      {s.species}{s.latin ? <em className="lat"> {s.latin}</em> : null}
+      {more.length > 0 && (
+        <span className="sp-more">
+          <button type="button" className="sp-more-btn" aria-expanded={open} onClick={(e)=>{ e.stopPropagation(); setOpen(!open); }}>
+            + {more.length} {more.length === 1 ? 'other' : 'others'} {open ? '▴' : '▾'}
+          </button>
+          {open && (
+            <ul className="sp-more-list">
+              {more.map((x)=><li key={x.name}>{x.name}{x.latin ? <em className="lat"> {x.latin.charAt(0) + x.latin.slice(1).toLowerCase()}</em> : null}</li>)}
+            </ul>
+          )}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function OverviewTab({ shelves, reservoir, reservoirOnline=true, reservoirFloor=20, rackStatus, lockouts=[], log, alerts, onOpenAlerts, onOpenHistory }){
   const active = shelves.filter(s=>s.active);
   const rs = PG.RACK_STATUS[rackStatus] || PG.RACK_STATUS.Operational;
@@ -115,7 +139,7 @@ function ShelfCard({ s, onAssign, onEdit, onSetEnabled, onUnassign, role }){
       <div className="sc-top">
         <div className="sc-no">{s.n}<small>SHELF</small></div>
         <div className="sc-sp">
-          <div className="nm">{s.species}{s.latin ? <em className="lat"> {s.latin}</em> : null}</div>
+          <SpeciesLine s={s}/>
           <div className="sc-badge" style={{color:meta.inkCol}}>{s.status}</div>
         </div>
       </div>
@@ -225,7 +249,7 @@ function MetricChart({ title, unit, color, series, y, range, fmtY, period, runs=
 function ShelfSection({ ps, shelf, range, period }){
   return (
     <div className="env-shelf">
-      <div className="env-shelf-h"><span className="sw" style={{background:shelf.stripe||'var(--river)'}}></span>Shelf {ps.n} · <span style={{textTransform:'none'}}>{shelf.species||''}</span></div>
+      <div className="env-shelf-h"><span className="sw" style={{background:shelf.stripe||'var(--river)'}}></span>Shelf {ps.n} · <span style={{textTransform:'none'}}>{shelf.species||''}{shelf.speciesMore && shelf.speciesMore.length ? ' +' + shelf.speciesMore.length : ''}</span></div>
       <MetricChart title="Soil Moisture" unit="%VWC" color="var(--river)" period={period} range={range} runs={ps.runs}
         series={ps.moist.series} y={ps.moist.y} fmtY={v=>v} now={shelf.probe ? shelf.moisture : null}/>
       <MetricChart title="Root Zone Temperature" unit="°F" color="var(--ochre-deep)" period={period} range={range} runs={ps.runs}
@@ -333,6 +357,7 @@ function editInitial(s){
   return {
     species: raw.species1 || s.species,
     species2: raw.species2 || '',
+    speciesList: raw.speciesList || [],
     lo: s.lo, hi: s.hi,
     durMin: raw.durMin || 5,
     // change 1: carry the shelf's real drain-back time into the edit modal.

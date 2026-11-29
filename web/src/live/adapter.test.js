@@ -197,3 +197,22 @@ describe('queue + purge (2026-11-13)', () => {
     expect(s2.status).toBe('Healthy');
   });
 });
+
+describe('buildShelves species list (2026-11-28)', () => {
+  it('keeps the first two in species and the rest in speciesMore', () => {
+    const zones = [zone({ config: { species: 'Texas Mountain Laurel', species_latin: 'SOPHORA SECUNDIFLORA',
+      species2: 'Chickasaw Plum', species2_latin: 'PRUNUS ANGUSTIFOLIA',
+      species_list: [{ name: 'Texas Mountain Laurel', latin: 'SOPHORA SECUNDIFLORA' }, { name: 'Chickasaw Plum', latin: 'PRUNUS ANGUSTIFOLIA' },
+        { name: 'Agarita', latin: 'MAHONIA TRIFOLIOLATA' }] } })];
+    const [s] = buildShelves(inputs({ zones }));
+    expect(s.species).toBe('Texas Mountain Laurel + Chickasaw Plum');
+    expect(s.speciesList.map((x) => x.name)).toEqual(['Texas Mountain Laurel', 'Chickasaw Plum', 'Agarita']);
+    expect(s.speciesMore.map((x) => x.name)).toEqual(['Agarita']);
+  });
+  it('reads an older two-slot shelf as a list', () => {
+    const zones = [zone({ config: { species: 'Buttonbush', species2: 'Inland Sea Oats' } })];
+    const [s] = buildShelves(inputs({ zones }));
+    expect(s.speciesList.map((x) => x.name)).toEqual(['Buttonbush', 'Inland Sea Oats']);
+    expect(s.speciesMore).toEqual([]);
+  });
+});

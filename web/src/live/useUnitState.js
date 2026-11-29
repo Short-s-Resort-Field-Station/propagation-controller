@@ -269,16 +269,18 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
       setShelfEnabled: (n, enabled) => run(enabled ? 'Enable' : 'Disable', api.patchZone(zoneKeyFor(n), { enabled })),
       // change 2: clear a shelf's assignment → auto-disable (sensors + valve).
       unassign: (n) => run('Clear bay', api.patchZone(zoneKeyFor(n), {
-        species: '', species_latin: '', species2: '', species2_latin: '', enabled: false,
+        species_list: [], enabled: false,
       })),
       assign: async (n, fields) => {
         const zoneKey = zoneKeyFor(n);
         try {
           await api.patchZone(zoneKey, {
-            species: fields.species,
-            species_latin: fields.tag,
-            species2: fields.species2 || '',
-            species2_latin: fields.tag2 || '',
+            // The whole list; the controller mirrors its first two into the
+            // older species / species2 slots (2026-11-28).
+            species_list: fields.speciesList || [
+              { name: fields.species, latin: fields.tag },
+              ...(fields.species2 ? [{ name: fields.species2, latin: fields.tag2 || '' }] : []),
+            ],
             enabled: true,
             // live-edit (ebb-flow): drain-back time — valve holds open after pump stops.
             drain_seconds: (fields.drainMin != null ? fields.drainMin : 5) * 60,

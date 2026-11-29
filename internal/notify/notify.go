@@ -216,13 +216,21 @@ func (s *Service) refreshNames() {
 	names := map[string]zoneInfo{}
 	for _, z := range zs {
 		var cfg struct {
-			Species  string `json:"species"`
-			Species2 string `json:"species2"`
+			Species     string `json:"species"`
+			Species2    string `json:"species2"`
+			SpeciesList []struct {
+				Name string `json:"name"`
+			} `json:"species_list"`
 		}
 		_ = json.Unmarshal([]byte(z.ConfigJSON), &cfg)
 		sp := cfg.Species
 		if cfg.Species2 != "" {
 			sp = sp + " · " + cfg.Species2
+		}
+		// A shelf with more than two species: the first two, then a count
+		// (a notification has no room for a list; 2026-11-28).
+		if more := len(cfg.SpeciesList) - 2; more > 0 {
+			sp = fmt.Sprintf("%s +%d", sp, more)
 		}
 		if sp == "" {
 			sp = z.Name

@@ -64,11 +64,14 @@ type ZoneConfig struct {
 	// at or above this value. The run duration remains the hard cap.
 	TargetMoisture *float64 `json:"target_moisture,omitempty"`
 	// Specimen assignment (species catalog or free text). A shelf may house
-	// two species at once (Austin, 2026-07-06).
-	Species       string `json:"species,omitempty"`
-	SpeciesLatin  string `json:"species_latin,omitempty"`
-	Species2      string `json:"species2,omitempty"`
-	Species2Latin string `json:"species2_latin,omitempty"`
+	// two species at once (Austin, 2026-07-06), and since 2026-11-28 any
+	// number: SpeciesList is the whole list, in order. Species / Species2
+	// always mirror its first two, so readers that know only two keep working.
+	Species       string         `json:"species,omitempty"`
+	SpeciesLatin  string         `json:"species_latin,omitempty"`
+	Species2      string         `json:"species2,omitempty"`
+	Species2Latin string         `json:"species2_latin,omitempty"`
+	SpeciesList   []SpeciesEntry `json:"species_list,omitempty"`
 
 	// change 3 (species profiles): monitoring-only target RANGES — the unit
 	// senses EC/temperature but does not control them. These drive the gauge
@@ -84,6 +87,46 @@ type ZoneConfig struct {
 	ProfileID   int64  `json:"profile_id,omitempty"`
 	ProfileName string `json:"profile_name,omitempty"`
 	Stage       string `json:"stage,omitempty"`
+}
+
+// SpeciesEntry is one species housed on a shelf.
+type SpeciesEntry struct {
+	Name  string `json:"name"`
+	Latin string `json:"latin,omitempty"`
+}
+
+// MaxShelfSpecies bounds how many species one shelf lists.
+const MaxShelfSpecies = 12
+
+// AllSpecies is the shelf's species in order: the list when there is one,
+// else the two fixed slots (configs written before 2026-11-28).
+func (c ZoneConfig) AllSpecies() []SpeciesEntry {
+	if len(c.SpeciesList) > 0 {
+		return c.SpeciesList
+	}
+	var out []SpeciesEntry
+	if c.Species != "" {
+		out = append(out, SpeciesEntry{c.Species, c.SpeciesLatin})
+	}
+	if c.Species2 != "" {
+		out = append(out, SpeciesEntry{c.Species2, c.Species2Latin})
+	}
+	return out
+}
+
+// SetSpecies stores the list and mirrors its first two into the fixed slots.
+func (c *ZoneConfig) SetSpecies(list []SpeciesEntry) {
+	c.SpeciesList = list
+	c.Species, c.SpeciesLatin, c.Species2, c.Species2Latin = "", "", "", ""
+	if len(list) > 0 {
+		c.Species, c.SpeciesLatin = list[0].Name, list[0].Latin
+	}
+	if len(list) > 1 {
+		c.Species2, c.Species2Latin = list[1].Name, list[1].Latin
+	}
+	if len(list) == 0 {
+		c.SpeciesList = nil
+	}
 }
 
 // MaxDrainSeconds bounds a zone's drain_seconds and a drain-only request.

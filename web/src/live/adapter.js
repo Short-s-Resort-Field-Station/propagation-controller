@@ -148,6 +148,13 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
     // Latin names as written (italicised by the UIs, after the common name).
     const latin = [cfg.species_latin, cfg.species2_latin].filter(Boolean).join(' · ');
     const cat = (cfg.species_category || '').toLowerCase();
+    // 2026-11-28: a shelf may list any number of species. species/latin
+    // above stay the first two (the touch panel shows only those); the
+    // website and phone show the rest behind "+ N others".
+    const speciesList = (Array.isArray(cfg.species_list) && cfg.species_list.length
+      ? cfg.species_list
+      : [cfg.species && { name: cfg.species, latin: cfg.species_latin }, cfg.species2 && { name: cfg.species2, latin: cfg.species2_latin }])
+      .filter((x) => x && x.name).map((x) => ({ name: x.name, latin: x.latin || '' }));
 
     return {
       n,
@@ -180,8 +187,11 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
       profileId: cfg.profile_id || 0,
       profileName: cfg.profile_name || '',
       stage: cfg.stage || '',
+      speciesList,
+      speciesMore: speciesList.slice(2),
       // Raw fields for the quick-edit modal (display strings above are joined).
       raw: {
+        speciesList,
         species1: cfg.species || '',
         species2: cfg.species2 || '',
         durMin: rule ? Math.max(1, Math.round(rule.run_duration_seconds / 60)) : 0,

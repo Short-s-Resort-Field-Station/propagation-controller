@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"propagation-controller/internal/irrigation"
 	"propagation-controller/internal/species"
 	"propagation-controller/internal/storage"
 )
@@ -56,22 +57,13 @@ func (s *Server) candidatesFor(zoneKey string) []shelfSpecies {
 	if err != nil || z == nil {
 		return []shelfSpecies{}
 	}
-	var cfg struct {
-		Species, SpeciesLatin, Species2, Species2Latin string
-	}
-	var raw map[string]any
-	_ = json.Unmarshal([]byte(z.ConfigJSON), &raw)
-	str := func(k string) string { v, _ := raw[k].(string); return strings.TrimSpace(v) }
-	cfg.Species, cfg.SpeciesLatin = str("species"), str("species_latin")
-	cfg.Species2, cfg.Species2Latin = str("species2"), str("species2_latin")
+	var cfg irrigation.ZoneConfig
+	_ = json.Unmarshal([]byte(z.ConfigJSON), &cfg)
 	out := []shelfSpecies{}
-	for _, c := range [][2]string{{cfg.Species, cfg.SpeciesLatin}, {cfg.Species2, cfg.Species2Latin}} {
-		if c[0] == "" {
-			continue
-		}
-		sp := shelfSpecies{Name: c[0], Latin: c[1]}
+	for _, c := range cfg.AllSpecies() {
+		sp := shelfSpecies{Name: c.Name, Latin: c.Latin}
 		for _, k := range species.Catalog {
-			if strings.EqualFold(k.Common, c[0]) {
+			if strings.EqualFold(k.Common, c.Name) {
 				sp.Category = k.Category
 				if sp.Latin == "" {
 					sp.Latin = k.Latin
@@ -117,20 +109,28 @@ func namePlants(cands []shelfSpecies, plants []visionPlant) []plantName {
 			out[i] = plantName{Why: "no species is recorded for this shelf"}
 		case len(cands) == 1:
 			out[i] = plantName{Species: cands[0].Name, Sure: true, Why: "the only species recorded on this shelf"}
-		case len(grass) == 1 && len(broad) == 1 && p.Elong != nil:
+		case len(grass) == 1 && len(broad) >= 1 && p.Elong != nil:
+			// One grass among broad-leaved species: shape can pick out the
+			// grass; among several broad-leaved species it cannot say which.
 			e, f := *p.Elong, 1.0
 			if p.Fill != nil {
 				f = *p.Fill
+			}
+			broadName := func(why string) plantName {
+				if len(broad) == 1 {
+					return plantName{Species: broad[0].Name, Sure: true, Why: why}
+				}
+				return plantName{Why: why + ": one of " + names(broad)}
 			}
 			switch {
 			case p.Kind == "pink":
 				// The grasses on these shelves are never pink; a long pink
 				// leaf is a broad-leaved seedling's (seen on Shelf 2).
-				out[i] = plantName{Species: broad[0].Name, Sure: true, Why: "pink leaves: not the grass"}
+				out[i] = broadName("pink leaves: not the grass")
 			case e >= grassElong && f <= grassFill:
 				out[i] = plantName{Species: grass[0].Name, Sure: true, Why: fmt.Sprintf("long, narrow leaves (%.1f times longer than wide): the shelf's grass", e)}
 			case e <= broadElong:
-				out[i] = plantName{Species: broad[0].Name, Sure: true, Why: fmt.Sprintf("broad leaves (%.1f times longer than wide): not the grass", e)}
+				out[i] = broadName(fmt.Sprintf("broad leaves (%.1f times longer than wide): not the grass", e))
 			default:
 				out[i] = plantName{Why: fmt.Sprintf("shape in between (%.1f times longer than wide): %s", e, names(cands))}
 			}

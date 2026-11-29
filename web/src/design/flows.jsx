@@ -92,16 +92,25 @@ const STAGE_PRESETS = ['Seeds','Seedlings','Cuttings','Trimmings','Suckers','Sap
 // Assignment and quick-edit share this modal, laid out in labeled sections:
 // Specimen & Profile · Watering · Monitoring targets · Lighting. Photoperiod is
 // "lights on at + hours of light" so on/off can never add up to more than a day;
-// a shelf may carry a second specimen. With a `profiles` bridge ({list,save,
+// a shelf may carry more species (any number since 2026-11-28; the first
+// drives the profile and bands). With a `profiles` bridge ({list,save,
 // update}) the modal also picks/saves species profiles and edits the EC/temp
 // monitoring happy-bands.
 function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, profiles }){
   const cat = PG.SPECIES;
   const findIdx = (name)=>{ const k=cat.findIndex(s=>s.species===name); return k<0?0:k; };
   const [i, setI] = React.useState(initial && initial.species ? findIdx(initial.species) : 0);
-  const [j, setJ] = React.useState(initial && initial.species2 ? findIdx(initial.species2) : -1);
+  // Other species on the shelf, after the first (2026-11-28: any number).
+  const initialOthers = ()=>{
+    const names = initial && initial.speciesList && initial.speciesList.length
+      ? initial.speciesList.slice(1).map(x=>x.name)
+      : (initial && initial.species2 ? [initial.species2] : []);
+    return names.map(n=>cat.findIndex(s=>s.species===n)).filter(k=>k>=0);
+  };
+  const [others, setOthers] = React.useState(initialOthers);
+  const [addPick, setAddPick] = React.useState(-1);
   const sp = cat[i];
-  const sp2 = j>=0 ? cat[j] : null;
+  const otherSp = others.filter(k=>k!==i).map(k=>cat[k]);
   const [lo,setLo]   = React.useState(initial?initial.lo:sp.lo);
   const [hi,setHi]   = React.useState(initial?initial.hi:sp.hi);
   const [durMin,setDurMin] = React.useState(initial && initial.durMin ? initial.durMin : 5);
@@ -186,7 +195,8 @@ function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, p
 
   const submit = () => { if(!allOk) return;
     onAssign(shelfN, { active:true, species:sp.species, tag:sp.tag,
-      species2: sp2?sp2.species:'', tag2: sp2?sp2.tag:'',
+      species2: otherSp[0]?otherSp[0].species:'', tag2: otherSp[0]?otherSp[0].tag:'',
+      speciesList: [sp].concat(otherSp).map(s=>({ name: s.species, latin: s.tag })),
       moisture:Math.round((lo+hi)/2), lo, hi, durMin, drainMin, purgeAfterMin, purgeSec,
       ecLo, ecHi, tempLo, tempHi, minIntervalMin:coolMin, maxCycles,
       speciesId: sp.id, profileId: appliedProf?appliedProf.id:0, profileName: appliedProf?appliedProf.name:'', stage,
@@ -208,12 +218,21 @@ function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, p
             <div className="fx-latin"><em style={{textTransform:'capitalize'}}>{sp.tag.toLowerCase()}</em> &middot; {sp.hab}</div>
           </div>
           <div className="fx-field">
-            <div className="fx-k">Second specimen · optional</div>
-            <select className="fx-select" value={j} onChange={e=>setJ(+e.target.value)}>
-              <option value={-1}>None — single specimen</option>
-              {cat.map((s,k)=><option key={k} value={k}>{s.species} — {s.latin || s.tag}</option>)}
+            <div className="fx-k">Other species on this shelf · optional</div>
+            {otherSp.length > 0 && (
+              <div className="asg-others">
+                {otherSp.map((s)=>{ const k = cat.indexOf(s); return (
+                  <span key={k} className="asg-chip">{s.species}
+                    <button type="button" aria-label={'Remove '+s.species} onClick={()=>setOthers(o=>o.filter(x=>x!==k))}>&times;</button>
+                  </span>
+                ); })}
+              </div>
+            )}
+            <select className="fx-select" value={addPick} onChange={e=>{ const k=+e.target.value; if(k>=0 && k!==i && !others.includes(k)) setOthers(o=>o.concat([k])); setAddPick(-1); }}>
+              <option value={-1}>{otherSp.length ? 'Add another species…' : 'Add a species…'}</option>
+              {cat.map((s,k)=> k===i || others.includes(k) ? null : <option key={k} value={k}>{s.species} — {s.latin || s.tag}</option>)}
             </select>
-            {sp2 && <div className="fx-latin"><em style={{textTransform:'capitalize'}}>{sp2.tag.toLowerCase()}</em> &middot; shares the shelf's watering &amp; band</div>}
+            <div className="fx-latin">{otherSp.length ? 'All share the shelf’s watering and bands, set for the first species.' : 'For shelves that hold more than one species.'}</div>
           </div>
         </div>
         <div className="fx-2">
