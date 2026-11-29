@@ -92,11 +92,13 @@ def fetch_asset(asset, timeout=300):
 
 
 def newest_release():
-    """The newest release on this channel's repo whose tag fits the prefix."""
-    for rel in json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases?per_page=30")):
-        if not rel.get("draft") and TAG_RE.match(rel.get("tag_name", "")):
-            return rel
-    return None
+    """The newest release on this channel's repo whose tag fits the prefix.
+    GitHub does not list releases newest first (2026-11-28: it put an older
+    test build at the top and the unit sat on it), so sort by publish time."""
+    rels = [r for r in json.loads(fetch(f"https://api.github.com/repos/{REPO}/releases?per_page=100"))
+            if not r.get("draft") and TAG_RE.match(r.get("tag_name", ""))]
+    rels.sort(key=lambda r: r.get("published_at") or r.get("created_at") or "", reverse=True)
+    return rels[0] if rels else None
 
 
 def running_build():
