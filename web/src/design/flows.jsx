@@ -101,16 +101,25 @@ function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, p
   const findIdx = (name)=>{ const k=cat.findIndex(s=>s.species===name); return k<0?0:k; };
   const [i, setI] = React.useState(initial && initial.species ? findIdx(initial.species) : 0);
   // Other species on the shelf, after the first (2026-11-28: any number).
+  // Each is { name, latin }; catalog species and typed-in ones alike, so a
+  // species that is not in the catalog survives an edit.
   const initialOthers = ()=>{
-    const names = initial && initial.speciesList && initial.speciesList.length
-      ? initial.speciesList.slice(1).map(x=>x.name)
-      : (initial && initial.species2 ? [initial.species2] : []);
-    return names.map(n=>cat.findIndex(s=>s.species===n)).filter(k=>k>=0);
+    const list = initial && initial.speciesList && initial.speciesList.length
+      ? initial.speciesList.slice(1)
+      : (initial && initial.species2 ? [{ name: initial.species2, latin: initial.tag2 || '' }] : []);
+    return list.map(x=>{ const c=cat.find(s=>s.species===x.name); return { name: x.name, latin: x.latin || (c ? c.tag : '') }; });
   };
   const [others, setOthers] = React.useState(initialOthers);
   const [addPick, setAddPick] = React.useState(-1);
+  const [typed, setTyped] = React.useState(null); // { name, latin } while typing a species not in the catalog
   const sp = cat[i];
-  const otherSp = others.filter(k=>k!==i).map(k=>cat[k]);
+  const otherSp = others.filter(x=>x.name!==sp.species);
+  const hasOther = (name)=> others.some(x=>x.name.toLowerCase()===String(name).toLowerCase());
+  const addTyped = ()=>{
+    const name=(typed && typed.name || '').trim();
+    if(!name || hasOther(name) || name===sp.species){ setTyped(null); return; }
+    setOthers(o=>o.concat([{ name, latin: (typed.latin||'').trim().toUpperCase() }])); setTyped(null);
+  };
   const [lo,setLo]   = React.useState(initial?initial.lo:sp.lo);
   const [hi,setHi]   = React.useState(initial?initial.hi:sp.hi);
   const [durMin,setDurMin] = React.useState(initial && initial.durMin ? initial.durMin : 5);
@@ -195,8 +204,8 @@ function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, p
 
   const submit = () => { if(!allOk) return;
     onAssign(shelfN, { active:true, species:sp.species, tag:sp.tag,
-      species2: otherSp[0]?otherSp[0].species:'', tag2: otherSp[0]?otherSp[0].tag:'',
-      speciesList: [sp].concat(otherSp).map(s=>({ name: s.species, latin: s.tag })),
+      species2: otherSp[0]?otherSp[0].name:'', tag2: otherSp[0]?otherSp[0].latin:'',
+      speciesList: [{ name: sp.species, latin: sp.tag }].concat(otherSp.map(s=>({ name: s.name, latin: s.latin }))),
       moisture:Math.round((lo+hi)/2), lo, hi, durMin, drainMin, purgeAfterMin, purgeSec,
       ecLo, ecHi, tempLo, tempHi, minIntervalMin:coolMin, maxCycles,
       speciesId: sp.id, profileId: appliedProf?appliedProf.id:0, profileName: appliedProf?appliedProf.name:'', stage,
@@ -221,17 +230,31 @@ function AssignModal({ shelfN, onAssign, onClose, initial, onClear, onDisable, p
             <div className="fx-k">Other species on this shelf · optional</div>
             {otherSp.length > 0 && (
               <div className="asg-others">
-                {otherSp.map((s)=>{ const k = cat.indexOf(s); return (
-                  <span key={k} className="asg-chip">{s.species}
-                    <button type="button" aria-label={'Remove '+s.species} onClick={()=>setOthers(o=>o.filter(x=>x!==k))}>&times;</button>
+                {otherSp.map((s)=>(
+                  <span key={s.name} className="asg-chip" title={s.latin || ''}>{s.name}
+                    <button type="button" aria-label={'Remove '+s.name} onClick={()=>setOthers(o=>o.filter(x=>x.name!==s.name))}>&times;</button>
                   </span>
-                ); })}
+                ))}
               </div>
             )}
-            <select className="fx-select" value={addPick} onChange={e=>{ const k=+e.target.value; if(k>=0 && k!==i && !others.includes(k)) setOthers(o=>o.concat([k])); setAddPick(-1); }}>
+            <select className="fx-select" value={addPick} onChange={e=>{ const k=+e.target.value;
+              if(k===-2){ setTyped({ name:'', latin:'' }); }
+              else if(k>=0 && k!==i && !hasOther(cat[k].species)) setOthers(o=>o.concat([{ name: cat[k].species, latin: cat[k].tag }]));
+              setAddPick(-1); }}>
               <option value={-1}>{otherSp.length ? 'Add another species…' : 'Add a species…'}</option>
-              {cat.map((s,k)=> k===i || others.includes(k) ? null : <option key={k} value={k}>{s.species} — {s.latin || s.tag}</option>)}
+              {cat.map((s,k)=> k===i || hasOther(s.species) ? null : <option key={k} value={k}>{s.species} — {s.latin || s.tag}</option>)}
+              <option value={-2}>Not in the catalog — type a name…</option>
             </select>
+            {typed && (
+              <div className="asg-typed">
+                <input className="asg-input" placeholder="Common name" value={typed.name} autoFocus
+                  onChange={e=>setTyped({ ...typed, name: e.target.value })} onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); addTyped(); } }}/>
+                <input className="asg-input" placeholder="Latin name (optional)" value={typed.latin}
+                  onChange={e=>setTyped({ ...typed, latin: e.target.value })} onKeyDown={e=>{ if(e.key==='Enter'){ e.preventDefault(); addTyped(); } }}/>
+                <button type="button" className="fx-btn" onClick={addTyped}>Add</button>
+                <button type="button" className="fx-btn" onClick={()=>setTyped(null)}>Cancel</button>
+              </div>
+            )}
             <div className="fx-latin">{otherSp.length ? 'All share the shelf’s watering and bands, set for the first species.' : 'For shelves that hold more than one species.'}</div>
           </div>
         </div>

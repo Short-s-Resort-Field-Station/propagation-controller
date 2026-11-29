@@ -403,3 +403,5 @@ body.console .box-panel, .box-panel { margin-top: 18px; }
 .asg-others { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 .asg-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border: 1px solid var(--rule); border-radius: 2px; font-size: 13px; }
 .asg-chip button { background: transparent; border: 0; color: inherit; font-size: 15px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.asg-typed { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: center; }
+.asg-typed .asg-input { flex: 1 1 160px; min-width: 0; }
