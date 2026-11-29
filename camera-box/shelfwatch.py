@@ -6,8 +6,16 @@ one is due, measure it, and post the picture and the measurements back. The
 controller decides everything: whether cameras are on, how often, which trays
 are where. This box never controls anything.
 
-Runs on the Jetson's own Python 3.6 with no extra packages. The measuring is
-done by analyze.py inside the shelfvision container.
+Runs on the Jetson's own Python 3.6. The measuring is done by analyze.py
+inside the shelfvision container. USB cameras (usbcam.py, 2026-11-28) need
+numpy and OpenCV, so with any "usb" cameras configured shelfwatch runs from
+~/vision/venv with OPENBLAS_CORETYPE=ARMV8 (see shelfwatch.service).
+
+USB cameras also feed the live view: a small copy of each tray is pushed to
+the controller every couple of seconds while someone is watching it there,
+and every idle_seconds otherwise. Each timed still is also kept at full size
+on this box (archive_dir), so the long record lives here, not on the
+controller.
 
     shelfwatch.py --config /etc/shelfwatch.json          run forever
     shelfwatch.py --config /etc/shelfwatch.json --once   one pass, then exit
@@ -18,6 +26,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -56,6 +65,26 @@ class Box:
         self.image = cfg.get("image", "shelfvision:base")
         self.csi = dict({"width": 3264, "height": 2464, "framerate": 21, "warmup_frames": 30, "options": ""}, **cfg.get("csi", {}))
         os.makedirs(self.work, exist_ok=True)
+        live = cfg.get("live", {})
+        self.live_on = live.get("enabled", True)
+        self.live_width = int(live.get("width", 960))
+        self.live_quality = int(live.get("quality", 80))
+        self.live_fast = float(live.get("fast_seconds", 2))
+        self.live_idle = float(live.get("idle_seconds", 10))
+        self.archive_dir = cfg.get("archive_dir", os.path.join(self.work, "archive"))
+        self.archive_minutes = float(cfg.get("archive_minutes", 10))
+        self.archive_days = int(cfg.get("archive_days", 365))
+        self.archived = {}
+        self.usb = {}
+        if cfg.get("usb"):
+            import usbcam  # numpy + OpenCV; only needed for USB cameras
+            for key, u in cfg["usb"].items():
+                self.usb[key] = usbcam.UsbCamera(key, u["device"], u.get("profile", "lowlight"), u.get("crop"),
+                                                 u.get("width", 1280), u.get("height", 720), log=log)
+                self.sources.setdefault(key, "usb")
+            if self.live_on:
+                for key in self.usb:
+                    threading.Thread(target=self.live_loop, args=(key,), name="live-" + key, daemon=True).start()
         self.state_file = os.path.join(self.work, "state.json")
         try:
             self.last = json.load(open(self.state_file))
@@ -86,6 +115,68 @@ class Box:
         except urllib.error.HTTPError as e:
             raise RuntimeError("controller refused the upload: %s %s" % (e.code, e.read().decode()[:300]))
 
+    def put_live(self, key, jpeg):
+        req = urllib.request.Request(self.api + "/vision/live/" + key, data=jpeg, method="PUT", headers={
+            "Content-Type": "image/jpeg",
+            "Authorization": "Bearer " + self.token,
+        })
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode()).get("watching", False)
+
+    # ---- live view ------------------------------------------------------------
+
+    def live_loop(self, key):
+        """Push the newest small picture: fast while someone watches, slowly
+        otherwise. A refusal (camera not set up or switched off on the
+        controller, bad token) waits a minute and tries again."""
+        cam = self.usb[key]
+        complained = False
+        while True:
+            wait = self.live_idle
+            jpeg = cam.jpeg(width=self.live_width, quality=self.live_quality, max_age=5)
+            if jpeg:
+                try:
+                    if self.put_live(key, jpeg):
+                        wait = self.live_fast
+                    complained = False
+                except urllib.error.HTTPError as e:
+                    if not complained:
+                        log("live view for", key, "refused:", e.code, e.read().decode()[:200])
+                        complained = True
+                    wait = 60
+                except Exception as e:
+                    if not complained:
+                        log("live view for", key, "could not reach the controller:", str(e))
+                        complained = True
+                    wait = 15
+            time.sleep(wait)
+
+    # ---- the record on this box ----------------------------------------------
+
+    def archive(self, now):
+        """Keep a full-size picture of each USB camera every archive_minutes
+        while the lights are on, under archive_dir/<camera>/<date>/, and drop
+        days older than archive_days."""
+        for key, cam in self.usb.items():
+            last = self.archived.get(key, 0)
+            if time.time() - last < self.archive_minutes * 60 - POLL_SECONDS / 2:
+                continue
+            jpeg = cam.jpeg(quality=92)
+            if not jpeg:
+                continue
+            local = time.localtime()
+            d = os.path.join(self.archive_dir, key, time.strftime("%Y-%m-%d", local))
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, time.strftime("%H%M%S", local) + ".jpg"), "wb") as f:
+                f.write(jpeg)
+            self.archived[key] = time.time()
+        cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - self.archive_days * 86400))
+        for key in self.usb:
+            base = os.path.join(self.archive_dir, key)
+            for day in (os.listdir(base) if os.path.isdir(base) else []):
+                if day < cutoff:
+                    shutil.rmtree(os.path.join(base, day), ignore_errors=True)
+
     # ---- taking a picture ---------------------------------------------------
 
     def container(self, *args):
@@ -115,6 +206,12 @@ class Box:
             p = subprocess.run(["gst-launch-1.0", "-e"] + pipeline.split(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
             if p.returncode != 0 or not os.path.exists(out):
                 raise RuntimeError("camera %s gave no picture: %s" % (source, p.stderr.decode()[-300:]))
+        elif kind == "usb":
+            jpeg = self.usb[key].jpeg(quality=92) if key in self.usb else None
+            if not jpeg:
+                raise RuntimeError("camera %s has no recent picture" % key)
+            with open(out, "wb") as f:
+                f.write(jpeg)
         elif kind == "sim":
             lose = arg.partition("=")[2] if arg.startswith("lose=") else "0"
             self.container("--synth", "/work/" + key + ".jpg", "--layout", "/work/" + layout_name, "--lose", lose)
@@ -161,6 +258,11 @@ class Box:
         cfg = self.get_config()
         now = utc_now()
         done = 0
+        if self.usb and cfg.get("enabled") and (cfg.get("lights_on") or not cfg.get("only_when_lit")):
+            try:
+                self.archive(now)
+            except Exception as e:
+                log("could not archive:", str(e))
         for cam in cfg.get("cameras", []):
             key = cam["camera_key"]
             if key not in self.sources or not cam.get("enabled"):

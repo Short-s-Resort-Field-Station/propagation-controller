@@ -9,7 +9,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
-import { api, BASE, EXPORT_PATHS, exportUrl, VISION_IMAGE_PATH, visionImageUrl } from './api.js';
+import { api, BASE, EXPORT_PATHS, exportUrl, VISION_IMAGE_PATH, visionImageUrl, VISION_LIVE_PATH, visionLiveUrl } from './api.js';
 
 const ROUTES = fs.readFileSync(path.resolve(__dirname, '../../../internal/api/testdata/routes.txt'), 'utf8')
   .split('\n').filter(Boolean).map((l) => {
@@ -66,6 +66,11 @@ describe('api.js ↔ daemon route table', () => {
   it('a shelf picture loads from a path the daemon serves', () => {
     expect(visionImageUrl(7).startsWith(BASE)).toBe(true);
     expect(served('GET', '/api/v1' + VISION_IMAGE_PATH(7)), 'no route for a shelf picture').toBe(true);
+  });
+
+  it('a shelf live view loads from a path the daemon serves', () => {
+    expect(visionLiveUrl('shelf-2').startsWith(BASE)).toBe(true);
+    expect(served('GET', '/api/v1' + VISION_LIVE_PATH('shelf-2')), 'no route for a live view').toBe(true);
   });
 
   it('the route table is not empty and knows the scheduled modes', () => {

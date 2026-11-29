@@ -49,6 +49,8 @@ func newVisionServer(t *testing.T) (*Server, http.Handler) {
 		r.Post("/vision/alerts/{id}/ack", s.handleVisionAckAlert)
 		r.Post("/vision/captures", s.handleVisionIngest)
 		r.Get("/vision/captures/{id}/image", s.handleVisionImage)
+		r.Get("/vision/live/{key}", s.handleVisionLiveGet)
+		r.Put("/vision/live/{key}", s.handleVisionLivePut)
 		r.Post("/vision/capture-now", s.handleVisionCaptureNow)
 		r.Put("/vision/cameras/{key}", s.handleVisionPutCamera)
 		r.Get("/vision/devices", s.handleVisionDevices)
@@ -362,7 +364,7 @@ func TestVisionSilentCamera(t *testing.T) {
 	if w := doJSON(h, "PUT", "/settings", rack, `{"vision":{"only_when_lit":false,"silent_minutes":60}}`); w.Code != 200 {
 		t.Fatalf("settings: %d %s", w.Code, w.Body.String())
 	}
-	if got := s.visionSettings(); got.IntervalMinutes != 15 || got.SilentMinutes != 60 || got.OnlyWhenLit {
+	if got := s.visionSettings(); got.IntervalMinutes != 30 || got.SilentMinutes != 60 || got.OnlyWhenLit {
 		t.Fatalf("a partial settings update must keep the other fields, got %+v", got)
 	}
 	if w := doJSON(h, "PUT", "/settings", rack, `{"vision":{"interval_minutes":1}}`); w.Code != http.StatusBadRequest {

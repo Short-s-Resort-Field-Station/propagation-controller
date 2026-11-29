@@ -6,7 +6,11 @@ Requires=docker.service
 
 [Service]
 User=anelsen
-ExecStart=/usr/bin/python3 /opt/shelfwatch/shelfwatch.py --config /etc/shelfwatch.json
+SupplementaryGroups=video
+# USB cameras need numpy + OpenCV from the vision venv; numpy on the Nano
+# crashes without OPENBLAS_CORETYPE.
+Environment=OPENBLAS_CORETYPE=ARMV8
+ExecStart=/home/anelsen/vision/venv/bin/python /opt/shelfwatch/shelfwatch.py --config /etc/shelfwatch.json
 Restart=always
 RestartSec=20
 StateDirectory=shelfwatch

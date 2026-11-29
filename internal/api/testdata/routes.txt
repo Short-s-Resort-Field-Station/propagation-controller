@@ -48,6 +48,7 @@ GET /api/v1/vision/captures/{id}
 GET /api/v1/vision/captures/{id}/image
 GET /api/v1/vision/config
 GET /api/v1/vision/devices
+GET /api/v1/vision/live/{key}
 GET /api/v1/vision/series
 PATCH /api/v1/batches/{id}
 PATCH /api/v1/irrigation/zones/{zone_key}
@@ -94,3 +95,4 @@ PUT /api/v1/schedules/{schedule_key}
 PUT /api/v1/settings
 PUT /api/v1/species-profiles/{id}
 PUT /api/v1/vision/cameras/{key}
+PUT /api/v1/vision/live/{key}

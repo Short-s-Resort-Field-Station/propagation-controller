@@ -197,3 +197,7 @@ export const exportUrl = (which) => BASE + EXPORT_PATHS[which];
 // A shelf picture, loaded by an <img> tag. Checked by the contract test too.
 export const VISION_IMAGE_PATH = (id) => `/vision/captures/${id}/image`;
 export const visionImageUrl = (id) => BASE + VISION_IMAGE_PATH(id);
+// A shelf's live view: the newest small frame the camera box sent, polled by
+// an <img>. The cache-buster makes each poll a fresh fetch.
+export const VISION_LIVE_PATH = (key) => `/vision/live/${encodeURIComponent(key)}`;
+export const visionLiveUrl = (key) => BASE + VISION_LIVE_PATH(key) + '?t=' + Date.now();

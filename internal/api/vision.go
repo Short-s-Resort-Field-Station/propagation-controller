@@ -49,7 +49,10 @@ type visionSettings struct {
 }
 
 func defaultVisionSettings() visionSettings {
-	return visionSettings{Enabled: true, IntervalMinutes: 15, OnlyWhenLit: true, KeepDays: 14,
+	// A still every 30 minutes while the lights are on, every one kept for 14
+	// days, then one a day per camera (Austin, 2026-11-28: a record, without
+	// overloading the Piconium). Measuring happens on the camera box.
+	return visionSettings{Enabled: true, IntervalMinutes: 30, OnlyWhenLit: true, KeepDays: 14,
 		PlantsLostAlert: 2, GreenDropPct: 30, SilentMinutes: 90}
 }
 
@@ -747,6 +750,8 @@ type cameraStatus struct {
 	Batches []batchSeen            `json:"batches"`
 	// TraysMissing names trays the newest picture could not find.
 	TraysMissing []string `json:"trays_missing"`
+	// LiveAt is when the newest live frame arrived; empty when none has.
+	LiveAt string `json:"live_at,omitempty"`
 }
 
 func (s *Server) seenWithBatch(obs []storage.VisionObservation) []batchSeen {
@@ -802,6 +807,9 @@ func (s *Server) handleVisionStatus(w http.ResponseWriter, r *http.Request) {
 	out := make([]cameraStatus, 0, len(cams))
 	for _, c := range cams {
 		st := cameraStatus{cameraView: viewCamera(c), Batches: []batchSeen{}, TraysMissing: []string{}}
+		if at := s.visionLive.lastAt(c.CameraKey); !at.IsZero() {
+			st.LiveAt = at.UTC().Format(time.RFC3339)
+		}
 		if latest, err := s.vision.LatestCapture(c.CameraKey); err == nil && latest != nil {
 			st.Latest = latest
 			if obs, err := s.vision.ObservationsFor(latest.ID); err == nil {

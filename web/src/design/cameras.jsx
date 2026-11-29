@@ -1,4 +1,5 @@
-// Cameras tab (2026-11-21): a picture of each shelf, what the camera counts in
+// Cameras tab (2026-11-21; live views 2026-11-28): a live view and a record of
+// pictures of each shelf, what the camera counts in
 // it, and the alerts raised from those counts. A camera box on the network
 // takes the pictures and posts them to the controller; this tab only reads the
 // controller. Anyone can look. A Grower can ask for a picture, acknowledge an
@@ -32,13 +33,53 @@ function Field({ k, children, wide }) {
   return <label className={'bt-field' + (wide ? ' wide' : '')}><span className="fx-k">{k}</span>{children}</label>;
 }
 
+// ---- live view ----------------------------------------------------------------
+
+// A camera is live when its last live frame is under a minute old.
+const isLive = (cam) => !!cam.live_at && Date.now() - new Date(cam.live_at).getTime() < 60000;
+
+// LiveView polls the newest frame about once a second while the page is
+// visible. Each frame is loaded off-screen and swapped in when complete, so
+// the picture never flashes blank. Polling is what tells the camera box
+// someone is watching (it then sends every couple of seconds).
+function LiveView({ cam, store, onBig }) {
+  const [src, setSrc] = React.useState('');
+  const [at, setAt] = React.useState(0);
+  const [lost, setLost] = React.useState(false);
+  React.useEffect(() => {
+    let stop = false, timer = 0;
+    const next = (wait) => { if (!stop) timer = setTimeout(load, wait); };
+    function load() {
+      if (document.visibilityState === 'hidden') { next(2000); return; }
+      const url = store.liveUrl(cam.camera_key);
+      const img = new Image();
+      img.onload = () => { if (stop) return; setSrc(url); setAt(Date.now()); setLost(false); next(1000); };
+      img.onerror = () => { if (stop) return; setLost(true); next(4000); };
+      img.src = url;
+    }
+    load();
+    return () => { stop = true; clearTimeout(timer); };
+  }, [cam.camera_key, store]);
+  return (
+    <div className="cm-live">
+      {src
+        ? <img className="cm-img" src={src} alt={'Live view of ' + cam.name} onClick={() => onBig(src)}/>
+        : <div className="cm-noimg">{lost ? 'The camera is not sending a live view right now.' : 'Connecting to the camera…'}</div>}
+      <div className="cm-livebar"><span className={'cm-dot' + (src && !lost ? ' on' : '')}></span>
+        {src && !lost ? 'Live · ' + new Date(at).toLocaleTimeString() : lost && src ? 'Live view paused · last frame ' + new Date(at).toLocaleTimeString() : 'Live'}</div>
+    </div>
+  );
+}
+
 // ---- one camera: picture, earlier pictures, per-batch rows --------------------
 
 function CameraPanel({ cam, store, canLog, shelfName, onLogged }) {
   const [list, setList] = React.useState(null);   // earlier captures, newest first
   const [at, setAt] = React.useState(0);          // index into list; 0 = newest
   const [shown, setShown] = React.useState(null); // { capture, batches } for an earlier picture
-  const [big, setBig] = React.useState(false);
+  const [big, setBig] = React.useState('');      // URL shown full size, '' = none
+  const [view, setView] = React.useState(isLive(cam) ? 'live' : 'stills');
+  const live = isLive(cam);
   const [busy, setBusy] = React.useState('');
   const [note, setNote] = React.useState('');
   const latestId = cam.latest ? cam.latest.id : 0;
@@ -75,10 +116,18 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged }) {
         <div className="pm">{!cam.enabled ? 'Switched off' : capture ? 'Picture ' + dayAndClock(capture.captured_at) + (shown ? '' : ' · ' + ago(capture.captured_at)) : 'No picture yet'}</div>
       </div>
       <div className="pb">
-        {capture && capture.has_image
-          ? <img className="cm-img" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name + ' taken ' + dayAndClock(capture.captured_at)} onClick={() => setBig(true)}/>
-          : <div className="cm-noimg">{capture ? 'The picture for this time is no longer kept. The numbers are.' : 'Waiting for the first picture from the camera box.'}</div>}
-        {latestId > 0 && (
+        {(live || view === 'live') && (
+          <div className="cm-seg" role="tablist" aria-label={'View of ' + cam.name}>
+            <button role="tab" aria-selected={view === 'live'} className={view === 'live' ? 'on' : ''} onClick={() => setView('live')}>Live</button>
+            <button role="tab" aria-selected={view === 'stills'} className={view === 'stills' ? 'on' : ''} onClick={() => setView('stills')}>Record</button>
+          </div>
+        )}
+        {view === 'live'
+          ? <LiveView cam={cam} store={store} onBig={setBig}/>
+          : capture && capture.has_image
+            ? <img className="cm-img" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name + ' taken ' + dayAndClock(capture.captured_at)} onClick={() => setBig(store.imageUrl(capture.id))}/>
+            : <div className="cm-noimg">{capture ? 'The picture for this time is no longer kept. The numbers are.' : 'Waiting for the first picture from the camera box.'}</div>}
+        {view === 'stills' && latestId > 0 && (
           <div className="cm-scrub">
             <span className="fx-k">Earlier pictures</span>
             <input type="range" min="0" max={Math.max(0, (list ? list.length : 1) - 1)} step="1"
@@ -106,9 +155,9 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged }) {
         {capture && batches.length === 0 && <div className="ctrl-note">No tray layout is set for this camera yet, so nothing is counted.</div>}
         {note && <div className="ctrl-note">{note}</div>}
       </div>
-      {big && capture && (
-        <div className="fx-back" onClick={() => setBig(false)}>
-          <img className="cm-big" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name}/>
+      {big && (
+        <div className="fx-back" onClick={() => setBig('')}>
+          <img className="cm-big" src={big} alt={'Picture of ' + cam.name}/>
         </div>
       )}
     </div>
@@ -302,7 +351,9 @@ function CamerasTab({ store, role }) {
 
   if (!store) return <div className="db-h"><div className="ttl">Cameras</div><div className="sub">Available on a running unit</div></div>;
 
-  const cams = (st && st.cameras) || [];
+  // Cameras in shelf order (Shelf 2 above Shelf 3), then by key.
+  const cams = ((st && st.cameras) || []).slice().sort((a, b) =>
+    (a.zone_key || '~').localeCompare(b.zone_key || '~') || a.camera_key.localeCompare(b.camera_key));
   const alerts = (st && st.alerts) || [];
   const saveCamera = (key, body) => {
     setBusy(true); setFormErr('');

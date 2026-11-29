@@ -1,7 +1,23 @@
 {
-  "controller": "http://192.168.1.123/propagate",
+  "controller": "https://shortsfieldstation.org/propagate",
   "token": "PASTE-THE-TOKEN-FROM-THE-CAMERAS-TAB",
-  "sources": { "shelf-1": "csi:0", "shelf-2": "csi:1" },
+  "sources": { "shelf-1": "csi:0" },
+  "usb": {
+    "shelf-2": {
+      "device": "/dev/v4l/by-path/platform-70090000.xusb-usb-0:2.2:1.0-video-index0",
+      "profile": "lowlight",
+      "crop": [0.12, 0.0, 0.89, 1.0]
+    },
+    "shelf-3": {
+      "device": "/dev/v4l/by-path/platform-70090000.xusb-usb-0:2.4:1.0-video-index0",
+      "profile": "flicker",
+      "crop": [0.05, 0.15, 1.0, 0.9],
+      "width": 1600, "height": 1200
+    }
+  },
+  "live": { "enabled": true, "width": 960, "quality": 80, "fast_seconds": 2, "idle_seconds": 10 },
+  "archive_minutes": 10,
+  "archive_days": 365,
   "work_dir": "/var/lib/shelfwatch",
   "image": "shelfvision:base"
 }

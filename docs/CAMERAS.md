@@ -5,8 +5,9 @@ every pot, and posts the picture and the measurements to the controller. The
 controller keeps the pictures, turns pots into per-batch numbers, raises
 alerts, and serves the Cameras tab. Added 2026-11-21.
 
-Status: built and tested against the simulator with simulated pictures. It has
-not run against real cameras or the real unit.
+Status (2026-11-28): two real USB cameras (Shelf 2, Shelf 3) run on the Jetson
+and were tested end to end against the simulator: live views, timed stills,
+the Cameras tab. Not yet on the real unit.
 
 ## Rules
 
@@ -16,7 +17,9 @@ not run against real cameras or the real unit.
 - The controller is the source of truth: whether cameras are on, how often,
   tray layouts and alert thresholds are all kept here and edited only on the
   Cameras tab. The camera box reads them every 30 seconds.
-- Reads are public like the rest of the unit, so the shelf pictures are public.
+- Reads are public like the rest of the unit, so the shelf pictures and live
+  views are public. Every picture is cropped to its tray on the camera box
+  before it leaves (Austin, 2026-11-28), so the room and people stay out.
   Who acknowledged an alert is shown only to signed-in people. The list of
   camera boxes is Steward-only.
 
@@ -71,7 +74,41 @@ on brightness-normalised colour). A pot with at least 3% green counts as
 having a plant. It does not correct lens distortion yet, which will matter
 for the wide lenses.
 
+## Live views
+
+The camera box pushes a small JPEG (960 px wide) of each tray to
+`PUT /vision/live/{camera}` with its token. The controller keeps only the
+newest frame per camera, in memory: nothing is written to disk or the
+database. `GET /vision/live/{camera}` serves it to anyone. Each upload's reply
+says whether someone looked at that camera in the last 20 seconds; the box
+sends every 2 seconds while someone is watching and every 10 seconds
+otherwise. The Cameras tab shows Live and Record for each camera.
+
+## USB cameras (camera-box/usbcam.py)
+
+Each USB camera has a profile, found by testing under the grow light:
+
+| Profile | Camera | What it does |
+|---|---|---|
+| `lowlight` | Arducam 1080P Low Light (IMX291), Shelf 2 | Shortest exposure with the camera's tone pulled down; 25 fps and a 10-frame mean to smooth the light's flicker bands; brightened and colour-corrected in software. |
+| `flicker` | Arducam 8MP (IMX179), Shelf 3 | Exposure of one flicker period (8.3 ms), which cancels the banding in the sensor. No software correction. 1600x1200 for the full field of view. |
+
+Cameras are addressed by USB port (`/dev/v4l/by-path/...`) so they never swap,
+and a camera that is unplugged is reopened when it comes back. The crop per
+camera is `[left, top, right, bottom]` as fractions of the frame, in
+`/etc/shelfwatch.json`.
+
 ## Storage
+
+The record is kept so the Piconium is never loaded (Austin, 2026-11-28):
+
+- Controller: a still per camera every 30 minutes while the lights are on
+  (about 20 a day), every one kept for `keep_days` (14), then one a day. About
+  8 MB a day for two cameras, a rolling ~110 MB. Measuring happens on the
+  camera box.
+- Camera box: a full-size picture every 10 minutes while the lights are on,
+  under `/var/lib/shelfwatch/archive/<camera>/<date>/`, kept for a year.
+
 
 Pictures are JPEGs under `<data-dir>/vision/<camera>/<date>/`. Every picture
 is kept for `keep_days`; after that one picture a day per camera is kept. The

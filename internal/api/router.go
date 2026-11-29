@@ -45,6 +45,7 @@ type Server struct {
 	batches      *storage.BatchRepo
 	vision       *storage.VisionRepo
 	visionRT     visionRuntime
+	visionLive   liveStore
 	dataDir      string
 	eventLog     *logging.EventLogger
 	push         *notify.Service
@@ -230,6 +231,8 @@ func newRouter(d Deps) chi.Router {
 		r.Post("/vision/captures", s.handleVisionIngest)
 		r.Get("/vision/captures/{id}", s.handleVisionCapture)
 		r.Get("/vision/captures/{id}/image", s.handleVisionImage)
+		r.Get("/vision/live/{key}", s.handleVisionLiveGet)
+		r.Put("/vision/live/{key}", s.handleVisionLivePut)
 		r.Get("/vision/series", s.handleVisionBatchSeries)
 		r.Post("/vision/capture-now", s.handleVisionCaptureNow)
 		r.Put("/vision/cameras/{key}", s.handleVisionPutCamera)

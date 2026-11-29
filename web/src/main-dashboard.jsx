@@ -8,7 +8,7 @@ import { PG } from './design/data.jsx';
 import { Dashboard } from './design/dashboard.jsx';
 import { useUnitState } from './live/useUnitState.js';
 import { getEnvSeries } from './live/series.js';
-import { api, onUnauthorized, exportUrl, visionImageUrl } from './live/api.js';
+import { api, onUnauthorized, exportUrl, visionImageUrl, visionLiveUrl } from './live/api.js';
 import { LIGHT_OVERRIDE_MIN } from './live/useUnitState.js';
 import { LiveSignInModal, SetupModal, OperatorsModal, toDesignSession } from './live/auth-ui.jsx';
 import { usePush } from './live/push-ui.jsx';
@@ -157,7 +157,7 @@ function App() {
   // Cameras tab: the live API, the shelves a camera can look at, and logging
   // a camera count to a batch through the same call the Batches tab uses.
   const cameraStore = React.useMemo(() => ({
-    status: api.vision, captures: api.visionCaptures, capture: api.visionCapture, imageUrl: visionImageUrl,
+    status: api.vision, captures: api.visionCaptures, capture: api.visionCapture, imageUrl: visionImageUrl, liveUrl: visionLiveUrl,
     captureNow: api.visionCaptureNow, ackAlert: api.visionAckAlert,
     saveCamera: api.visionSaveCamera, deleteCamera: api.visionDeleteCamera,
     saveSettings: (vision) => api.putSettings({ vision }),
