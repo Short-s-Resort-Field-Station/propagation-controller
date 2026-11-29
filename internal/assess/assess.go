@@ -10,8 +10,12 @@
 // shelf summary. Results are advisory: nothing here touches a relay, and a
 // person's correction always wins.
 //
-// The API key lives in /etc/propagation-controller/anthropic.key (root-owned,
-// readable by the daemon). No key, no assessments; everything else works.
+// Two providers (Austin, 2026-11-28: "make it compatible with an openai key
+// as well"): Claude with /etc/propagation-controller/anthropic.key, or
+// OpenAI with /etc/propagation-controller/openai.key (and optionally
+// openai.model). Anthropic wins when both are installed. Keys are
+// root-owned and readable by the daemon. No key, no assessments; everything
+// else works.
 package assess
 
 import (
@@ -26,6 +30,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,10 +42,41 @@ import (
 )
 
 const (
-	DefaultKeyFile = "/etc/propagation-controller/anthropic.key"
-	Model          = "claude-opus-5-5"
-	maxSide        = 1568 // the longest side the API uses without downscaling
+	DefaultKeyDir = "/etc/propagation-controller"
+	Model         = "claude-opus-5-5"
+	maxSide       = 1568 // the longest side the models use without downscaling
 )
+
+// Reader is one vision-model provider.
+type Reader interface {
+	Assess(ctx context.Context, jpg []byte, shelf Shelf, boxes []Box) (Result, Usage, error)
+	Model() string
+	// Price is USD per million input and output tokens (0, 0 if unknown).
+	Price() (in, out float64)
+}
+
+func readKey(path string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// New returns a Reader for the first key found in dir, or nil.
+func New(dir string) Reader {
+	if key := readKey(filepath.Join(dir, "anthropic.key")); key != "" {
+		return &Assessor{client: anthropic.NewClient(option.WithAPIKey(key)), timeout: 3 * time.Minute}
+	}
+	if key := readKey(filepath.Join(dir, "openai.key")); key != "" {
+		model := readKey(filepath.Join(dir, "openai.model"))
+		if model == "" {
+			model = OpenAIModel
+		}
+		return newOpenAI(key, model)
+	}
+	return nil
+}
 
 // Box is one plant the camera box found, in fractions of the picture.
 type Box struct {
@@ -83,23 +119,14 @@ type Usage struct {
 	OutputTokens int64 `json:"output_tokens"`
 }
 
+// Assessor is the Claude provider.
 type Assessor struct {
 	client  anthropic.Client
 	timeout time.Duration
 }
 
-// New returns an Assessor if the key file holds a key, else nil.
-func New(keyFile string) *Assessor {
-	raw, err := os.ReadFile(keyFile)
-	if err != nil {
-		return nil
-	}
-	key := strings.TrimSpace(string(raw))
-	if key == "" {
-		return nil
-	}
-	return &Assessor{client: anthropic.NewClient(option.WithAPIKey(key)), timeout: 3 * time.Minute}
-}
+func (a *Assessor) Model() string             { return Model }
+func (a *Assessor) Price() (float64, float64) { return 4.0, 20.0 } // Claude Opus 5.5, 2026-11
 
 var schema = map[string]any{
 	"type":                 "object",

@@ -48,7 +48,7 @@ type Server struct {
 	vision       *storage.VisionRepo
 	visionRT     visionRuntime
 	visionLive   liveStore
-	assessor     *assess.Assessor
+	assessor     assess.Reader
 	aiKeyCheck   bool      // look for a key file (off in tests without a database)
 	aiKeyAt      time.Time // last time the key file was read
 	aiMu         sync.Mutex

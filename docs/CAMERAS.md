@@ -109,9 +109,11 @@ model gives with medium or high confidence, the shape rule.
 
 ## Vision model
 
-With a key in `/etc/propagation-controller/anthropic.key` (root:propagation,
-640; installed with `sudo sh set-anthropic-key.sh`, picked up within a minute),
-each timed still goes to Claude (`claude-opus-5-5`) with the numbered boxes
+With a key in `/etc/propagation-controller/anthropic.key` or `openai.key`
+(root:propagation, 640; installed with `sudo sh set-ai-key.sh`, which tells
+them apart; picked up within a minute; Anthropic wins if both are there),
+each timed still goes to Claude (`claude-opus-5-5`) or OpenAI (`gpt-6.2-sol`,
+or the model named in `openai.model`) with the numbered boxes
 drawn on, the shelf's species, its moisture and band, and its last watering.
 It returns, per box, a species (from the shelf's list or "unsure"), its
 confidence, a health reading and a note; boxes that are not plants; plants

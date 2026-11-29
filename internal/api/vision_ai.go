@@ -21,27 +21,33 @@ import (
 // shelf. Runs on each timed still (four a day per camera) when a key is
 // installed and the camera setting "ai_assess" is on. Signed-in only.
 
-// Prices per million tokens for the cost line on the Cameras tab (Claude
-// Opus 5.5 first-party rates, 2026-11).
-const aiInputPerMTok, aiOutputPerMTok = 4.0, 20.0
-
-func aiCost(in, out int64) float64 {
-	return float64(in)/1e6*aiInputPerMTok + float64(out)/1e6*aiOutputPerMTok
+// aiCost prices a call at the model's rates (USD per million tokens).
+func aiCost(model string, in, out int64) float64 {
+	pin, pout := 0.0, 0.0
+	switch {
+	case model == assess.Model:
+		pin, pout = 4.0, 20.0
+	default:
+		if p, ok := assess.OpenAIPrices[model]; ok {
+			pin, pout = p[0], p[1]
+		}
+	}
+	return float64(in)/1e6*pin + float64(out)/1e6*pout
 }
 
-// newAssessor reads the API key; PROPAGATION_ANTHROPIC_KEY_FILE overrides
-// the path (for development).
-func newAssessor() *assess.Assessor {
-	path := os.Getenv("PROPAGATION_ANTHROPIC_KEY_FILE")
-	if path == "" {
-		path = assess.DefaultKeyFile
+// newAssessor reads whichever API key is installed;
+// PROPAGATION_AI_KEY_DIR overrides the folder (for development).
+func newAssessor() assess.Reader {
+	dir := os.Getenv("PROPAGATION_AI_KEY_DIR")
+	if dir == "" {
+		dir = assess.DefaultKeyDir
 	}
-	return assess.New(path)
+	return assess.New(dir)
 }
 
 // ai returns the assessor, reading the key file again if there was none:
 // installing a key takes effect without restarting the daemon.
-func (s *Server) ai() *assess.Assessor {
+func (s *Server) ai() assess.Reader {
 	s.aiMu.Lock()
 	defer s.aiMu.Unlock()
 	if s.assessor == nil && s.aiKeyCheck && time.Since(s.aiKeyAt) > 30*time.Second {
@@ -72,7 +78,7 @@ func (s *Server) aiFor(captureID int64) *aiView {
 		return v
 	}
 	v.Model, v.At, v.Error = a.Model, a.CreatedAt, a.Error
-	v.CostUSD = aiCost(a.InputTokens, a.OutputTokens)
+	v.CostUSD = aiCost(a.Model, a.InputTokens, a.OutputTokens)
 	if a.ResultJSON != "" {
 		var r assess.Result
 		if json.Unmarshal([]byte(a.ResultJSON), &r) == nil {
@@ -137,7 +143,7 @@ func (s *Server) runAssessment(captureID int64) {
 	defer func() { s.aiMu.Lock(); delete(s.aiRunning, captureID); s.aiMu.Unlock() }()
 
 	save := func(r *assess.Result, use assess.Usage, err error) {
-		a := storage.VisionAssessment{CaptureID: captureID, Model: assess.Model,
+		a := storage.VisionAssessment{CaptureID: captureID, Model: assessor.Model(),
 			InputTokens: use.InputTokens, OutputTokens: use.OutputTokens, CreatedAt: storage.VisionTime(time.Now())}
 		if err != nil {
 			a.Error = err.Error()
