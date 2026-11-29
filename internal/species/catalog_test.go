@@ -29,3 +29,20 @@ func TestCatalogIDsUniqueAndComplete(t *testing.T) {
 		}
 	}
 }
+
+func TestCatalogAlphabeticalWithWildflowers(t *testing.T) {
+	for i := 1; i < len(Catalog); i++ {
+		if Catalog[i-1].Common > Catalog[i].Common {
+			t.Errorf("not alphabetical: %s before %s", Catalog[i-1].Common, Catalog[i].Common)
+		}
+	}
+	for _, want := range []string{"Butterfly Weed", "Green Milkweed", "Pincushion Daisy"} {
+		found := false
+		for _, s := range Catalog {
+			found = found || (s.Common == want && s.Category == "wildflower")
+		}
+		if !found {
+			t.Errorf("catalog missing wildflower %s", want)
+		}
+	}
+}

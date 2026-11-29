@@ -13,12 +13,20 @@ type Species struct {
 	ID         string `json:"id"` // botanical ID, e.g. QUMA
 	Common     string `json:"common_name"`
 	Latin      string `json:"latin_name"`
-	Category   string `json:"category"`   // canopy | nurse | riparian | wildlife | specialty | shrub | vine | grass
+	Category   string `json:"category"`   // canopy | nurse | riparian | wildlife | specialty | shrub | vine | grass | wildflower
 	Method     string `json:"method"`     // seed | cuttings | hybrid
 	Difficulty int    `json:"difficulty"` // 1 (easiest) – 5
 }
 
 // Catalog is alphabetical by common name, as the website files it.
+//
+// 2026-11-28 (Austin: "We need to add all those other plants to the lineup as
+// well. not sure why we dont have milkweeds on this"): three wildflowers
+// growing on Shelf 2 are added ahead of any website plate. Their method and
+// difficulty are provisional (Claude's reading of standard propagation:
+// milkweeds from cold-stratified seed, butterfly weed's taproot makes it
+// harder to move); replace with the plate's values when one is written.
+// "Pincushion Daisy" is taken to be Gaillardia suavis.
 var Catalog = []Species{
 	{"MATR", "Agarita", "Mahonia trifoliolata", "shrub", "hybrid", 4},                        // website plate N
 	{"TADI", "Bald Cypress", "Taxodium distichum", "riparian", "hybrid", 1},                  // website plate G
@@ -26,6 +34,7 @@ var Catalog = []Species{
 	{"PRSE", "Black Cherry", "Prunus serotina var. eximia", "wildlife", "seed", 2},           // website plate I
 	{"SANI", "Black Willow", "Salix nigra", "riparian", "cuttings", 1},                       // website plate D
 	{"QUMA", "Bur Oak", "Quercus macrocarpa", "canopy", "seed", 2},                           // website plate B
+	{"ASTU", "Butterfly Weed", "Asclepias tuberosa", "wildflower", "seed", 3},                // no plate yet (2026-11-28)
 	{"CEOC", "Buttonbush", "Cephalanthus occidentalis", "shrub", "hybrid", 2},                // website plate X
 	{"ULCR", "Cedar Elm", "Ulmus crassifolia", "canopy", "seed", 1},                          // website plate E
 	{"PRAN", "Chickasaw Plum", "Prunus angustifolia", "wildlife", "cuttings", 2},             // website plate R
@@ -34,6 +43,7 @@ var Catalog = []Species{
 	{"FOPU", "Elbowbush", "Forestiera pubescens", "shrub", "hybrid", 3},                      // website plate O
 	{"RHLA", "Flameleaf Sumac", "Rhus lanceolata", "shrub", "hybrid", 2},                     // website plate FL
 	{"RHAR", "Fragrant Sumac", "Rhus aromatica", "shrub", "hybrid", 3},                       // website plate P
+	{"ASVI", "Green Milkweed", "Asclepias viridis", "wildflower", "seed", 3},                 // no plate yet (2026-11-28)
 	{"CHLA", "Inland Sea Oats", "Chasmanthium latifolium", "grass", "hybrid", 1},             // website plate lib
 	{"QUVI", "Live Oak", "Quercus fusiformis", "canopy", "seed", 2},                          // website plate C
 	{"UNSP", "Mexican Buckeye", "Ungnadia speciosa", "shrub", "seed", 2},                     // website plate MB
@@ -41,6 +51,7 @@ var Catalog = []Species{
 	{"VIMU", "Mustang Grape", "Vitis mustangensis", "vine", "cuttings", 3},                   // website plate S
 	{"CERE", "Netleaf Hackberry", "Celtis laevigata var. reticulata", "wildlife", "seed", 1}, // website plate Y
 	{"CAIL", "Pecan", "Carya illinoinensis", "riparian", "seed", 1},                          // website plate F
+	{"GASU", "Pincushion Daisy", "Gaillardia suavis", "wildflower", "seed", 2},               // no plate yet (2026-11-28)
 	{"ILDE", "Possumhaw Holly", "Ilex decidua", "shrub", "cuttings", 3},                      // website plate V
 	{"QUST", "Post Oak", "Quercus stellata", "canopy", "seed", 2},                            // website plate A
 	{"CELA", "Sugarberry", "Celtis laevigata var. laevigata", "wildlife", "seed", 1},         // website plate H

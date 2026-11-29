@@ -8,7 +8,7 @@ export const PUMP_RELAY = 7;
 export const FANS_RELAY = 4;
 
 const CAT_STRIPE = {
-  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)',
+  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)', wildflower: 'var(--ochre)',
   wildlife: 'var(--ochre)', specialty: 'var(--oxblood)', shrub: 'var(--sage)',
   vine: 'var(--sage)', grass: 'var(--river)',
 };
