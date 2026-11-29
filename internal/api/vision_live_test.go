@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -119,3 +120,120 @@ func TestVisionInsightsNeedSignIn(t *testing.T) {
 }
 
 func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
+
+// TestVisionPlantCorrections: the camera's boxes come in with a still; a
+// signed-in Grower corrects them; visitors see neither; undoing goes back to
+// the camera's boxes; bad boxes are refused.
+func TestVisionPlantCorrections(t *testing.T) {
+	_, h := newVisionServer(t)
+	token := setupCamera(t, h)
+
+	// A still with two found plants, posted the way shelfwatch does.
+	meta := `{"camera_key":"shelf-1","captured_at":"` + time.Now().UTC().Format(time.RFC3339) + `","width":100,"height":100,
+		"plants":[{"x":0.1,"y":0.1,"w":0.2,"h":0.2,"kind":"green","score":0.8},{"x":0.5,"y":0.5,"w":0.1,"h":0.1,"kind":"pink","score":0.4}]}`
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("meta", meta)
+	fw, _ := mw.CreateFormFile("image", "shot.jpg")
+	_, _ = fw.Write(tinyJPEG)
+	mw.Close()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/vision/captures", &buf)
+	req.RemoteAddr = visitor
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	var made struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &made)
+	if w.Code != 201 {
+		t.Fatalf("upload: %d %s", w.Code, w.Body.String())
+	}
+	path := "/vision/captures/" + itoa(made.ID)
+
+	type pv struct {
+		Plants struct {
+			Found     []visionPlant `json:"found"`
+			Corrected *struct {
+				Plants    []visionPlant `json:"plants"`
+				LabeledBy string        `json:"labeled_by"`
+			} `json:"corrected"`
+		} `json:"plants"`
+	}
+	var got pv
+	_ = json.Unmarshal(doJSON(h, "GET", path, rack, "").Body.Bytes(), &got)
+	if len(got.Plants.Found) != 2 || got.Plants.Corrected != nil {
+		t.Fatalf("signed-in read: %+v", got)
+	}
+	got = pv{}
+	_ = json.Unmarshal(doJSON(h, "GET", path, visitor, "").Body.Bytes(), &got)
+	if len(got.Plants.Found) != 0 {
+		t.Fatalf("a visitor must not see the plant boxes: %+v", got)
+	}
+
+	// Visitors cannot correct; bad boxes are refused; a good correction wins.
+	if w := doJSON(h, "PUT", path+"/plants", visitor, `{"plants":[]}`); w.Code != http.StatusUnauthorized {
+		t.Fatalf("visitor correction: want 401, got %d", w.Code)
+	}
+	if w := doJSON(h, "PUT", path+"/plants", rack, `{"plants":[{"x":0.9,"y":0.1,"w":0.3,"h":0.1}]}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("box outside the picture: want 400, got %d", w.Code)
+	}
+	if w := doJSON(h, "PUT", path+"/plants", rack, `{"plants":[{"x":0.1,"y":0.1,"w":0.2,"h":0.2,"kind":"green","score":0.8},
+		{"x":0.7,"y":0.7,"w":0.1,"h":0.1},{"x":0.3,"y":0.6,"w":0.1,"h":0.1}]}`); w.Code != 200 {
+		t.Fatalf("correction: %d %s", w.Code, w.Body.String())
+	}
+	got = pv{}
+	_ = json.Unmarshal(doJSON(h, "GET", path, rack, "").Body.Bytes(), &got)
+	c := got.Plants.Corrected
+	if c == nil || len(c.Plants) != 3 || c.LabeledBy != "Rack Console" || c.Plants[0].Score != nil || len(got.Plants.Found) != 2 {
+		t.Fatalf("correction not kept as sent: %+v", got.Plants)
+	}
+	var st struct {
+		Cameras []struct {
+			Plants    *int `json:"plants"`
+			Corrected int  `json:"corrected_stills"`
+		} `json:"cameras"`
+	}
+	_ = json.Unmarshal(doJSON(h, "GET", "/vision", rack, "").Body.Bytes(), &st)
+	if st.Cameras[0].Plants == nil || *st.Cameras[0].Plants != 3 || st.Cameras[0].Corrected != 1 {
+		t.Fatalf("status should count the corrected plants: %+v", st)
+	}
+	if w := doJSON(h, "DELETE", path+"/plants", rack, ""); w.Code != 200 {
+		t.Fatalf("undo correction: %d", w.Code)
+	}
+	got = pv{}
+	_ = json.Unmarshal(doJSON(h, "GET", path, rack, "").Body.Bytes(), &got)
+	if got.Plants.Corrected != nil {
+		t.Fatalf("correction still there after undo")
+	}
+}
+
+// TestVisionLivePlants: boxes ride on a live frame and only signed-in people
+// read them; a malformed header is ignored, not refused.
+func TestVisionLivePlants(t *testing.T) {
+	_, h := newVisionServer(t)
+	token := setupCamera(t, h)
+	send := func(hdr string) int {
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/vision/live/shelf-1", bytes.NewReader(tinyJPEG))
+		req.RemoteAddr = visitor
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Plants", hdr)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w.Code
+	}
+	if c := send(`[{"x":0.1,"y":0.1,"w":0.2,"h":0.2,"kind":"green"}]`); c != 200 {
+		t.Fatalf("live frame with boxes: %d", c)
+	}
+	if w := doJSON(h, "GET", "/vision/live/shelf-1/plants", visitor, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("visitor live boxes: want 401, got %d", w.Code)
+	}
+	var r struct{ Plants []visionPlant }
+	_ = json.Unmarshal(doJSON(h, "GET", "/vision/live/shelf-1/plants", rack, "").Body.Bytes(), &r)
+	if len(r.Plants) != 1 {
+		t.Fatalf("live boxes: %+v", r)
+	}
+	time.Sleep(liveMinGap + 50*time.Millisecond)
+	if c := send(`not json`); c != 200 {
+		t.Fatalf("a bad X-Plants header must not refuse the frame, got %d", c)
+	}
+}
