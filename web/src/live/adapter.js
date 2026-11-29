@@ -8,7 +8,7 @@ export const PUMP_RELAY = 7;
 export const FANS_RELAY = 4;
 
 const CAT_STRIPE = {
-  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)', wildflower: 'var(--ochre)',
+  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)', wildflower: 'var(--ochre)', wetland: 'var(--river)',
   wildlife: 'var(--ochre)', specialty: 'var(--oxblood)', shrub: 'var(--sage)',
   vine: 'var(--sage)', grass: 'var(--river)',
 };
@@ -327,7 +327,7 @@ export function buildSpeciesCatalog(speciesResp) {
     tag: s.latin_name.toUpperCase(),
     latin: s.latin_name,
     hab: s.category.charAt(0).toUpperCase() + s.category.slice(1) +
-      ' · ' + s.method + ' · difficulty ' + s.difficulty + '/5',
+      ' · ' + s.method + (s.difficulty ? ' · difficulty ' + s.difficulty + '/5' : ''),
     category: s.category,
     lo: 40, hi: 70, temp: 75, onH: 6, offH: 19, fan: 1,
     // change 3: default happy-band ranges (monitoring only) until a profile

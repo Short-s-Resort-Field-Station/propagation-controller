@@ -15,7 +15,7 @@ func TestCatalogIDsUniqueAndComplete(t *testing.T) {
 		if s.Latin == "" || s.Common == "" || s.Category == "" {
 			t.Errorf("%+v: missing field", s)
 		}
-		if s.Difficulty < 1 || s.Difficulty > 5 {
+		if s.Difficulty < 0 || s.Difficulty > 5 {
 			t.Errorf("%s: difficulty %d", s.Common, s.Difficulty)
 		}
 	}
@@ -44,5 +44,14 @@ func TestCatalogAlphabeticalWithWildflowers(t *testing.T) {
 		if !found {
 			t.Errorf("catalog missing wildflower %s", want)
 		}
+	}
+}
+
+func TestCatalogHasTheWholeWebsite(t *testing.T) {
+	if len(websiteCatalog) < 68 {
+		t.Errorf("website catalog has %d species, want the website's 68 or more", len(websiteCatalog))
+	}
+	if len(Catalog) != len(websiteCatalog)+len(extraCatalog) {
+		t.Errorf("catalog %d = website %d + extras %d expected", len(Catalog), len(websiteCatalog), len(extraCatalog))
 	}
 }
