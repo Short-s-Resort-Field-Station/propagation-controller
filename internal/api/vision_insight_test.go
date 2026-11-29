@@ -93,13 +93,14 @@ func TestVisionMeasuresAndWater(t *testing.T) {
 // box it calls not-a-plant is marked.
 func TestAINames(t *testing.T) {
 	cands := []shelfSpecies{{Name: "Texas Mountain Laurel"}, {Name: "Chickasaw Plum"}}
-	plants := []visionPlant{{}, {}, {Species: "Chickasaw Plum"}, {}}
+	plants := []visionPlant{{}, {}, {Species: "Chickasaw Plum"}, {}, {}}
 	names := namePlants(cands, plants)
 	r := &assess.Result{
 		Plants: []assess.PlantReading{
 			{N: 1, Species: "texas mountain laurel", Confidence: "high", Health: "healthy", Note: "glossy pinnate leaves"},
 			{N: 2, Species: "Chickasaw Plum", Confidence: "low", Health: "wilting", Note: "drooping"},
 			{N: 3, Species: "Texas Mountain Laurel", Confidence: "high", Health: "healthy"},
+			{N: 5, Species: "Chickasaw Plum (prunus angustifolia)", Confidence: "medium", Health: "healthy"},
 		},
 		NotPlantBoxes: []int{4},
 	}
@@ -115,6 +116,9 @@ func TestAINames(t *testing.T) {
 	}
 	if got[3].Why != "vision model: not a plant" {
 		t.Errorf("not-a-plant box not marked: %+v", got[3])
+	}
+	if got[4].Species != "Chickasaw Plum" {
+		t.Errorf("a name with the Latin in brackets should still match: %+v", got[4])
 	}
 }
 

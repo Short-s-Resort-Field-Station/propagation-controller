@@ -119,8 +119,12 @@ func (s *Server) shelfFor(cam storage.VisionCamera) assess.Shelf {
 	if s.cycles != nil {
 		if c, err := s.cycles.LastWateredForZone(zone.ID); err == nil && c != nil {
 			sh.LastWatered = c.StartedAt.Local().Format("2006-01-02 15:04")
-			if c.ActualDurationSeconds != nil {
-				sh.LastWatered += fmt.Sprintf(", %d min soak", *c.ActualDurationSeconds/60)
+			if d := c.ActualDurationSeconds; d != nil {
+				if *d < 120 {
+					sh.LastWatered += fmt.Sprintf(", pump ran %d s", *d)
+				} else {
+					sh.LastWatered += fmt.Sprintf(", %d min soak", (*d+30)/60)
+				}
 			}
 		}
 	}
@@ -241,7 +245,13 @@ func aiNames(names []plantName, plants []visionPlant, r *assess.Result, cands []
 			continue
 		}
 		out[i].Health, out[i].Note = p.Health, p.Note
-		if name, ok := known[strings.ToLower(strings.TrimSpace(p.Species))]; ok && p.Confidence != "low" {
+		// The model may answer "Buttonbush (cephalanthus occidentalis)", the
+		// way the shelf's species are listed to it: match the common name.
+		said := strings.TrimSpace(p.Species)
+		if i := strings.Index(said, " ("); i > 0 {
+			said = said[:i]
+		}
+		if name, ok := known[strings.ToLower(said)]; ok && p.Confidence != "low" {
 			out[i].Species, out[i].Sure = name, true
 			out[i].Why = "vision model (" + p.Confidence + " confidence)"
 		}
