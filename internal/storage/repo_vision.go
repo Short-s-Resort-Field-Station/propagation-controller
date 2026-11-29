@@ -303,6 +303,26 @@ func (r *VisionRepo) Label(captureID int64) (*VisionLabel, error) {
 	return &l, err
 }
 
+// LatestLabelBefore is the newest correction on an earlier still from the same
+// camera, with that still's time, or nil. A fixed camera sees the same pots
+// from one still to the next, so a person's last correction carries forward.
+func (r *VisionRepo) LatestLabelBefore(cameraKey, capturedAt string) (*VisionLabel, string, error) {
+	var l VisionLabel
+	var at string
+	err := r.db.QueryRow(`SELECT l.capture_id, l.plants_json, l.labeled_by, l.labeled_at, c.captured_at
+		FROM vision_labels l JOIN vision_captures c ON c.id = l.capture_id
+		WHERE c.camera_key = ? AND c.captured_at < ?
+		ORDER BY c.captured_at DESC LIMIT 1`, cameraKey, capturedAt).
+		Scan(&l.CaptureID, &l.PlantsJSON, &l.LabeledBy, &l.LabeledAt, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return &l, at, nil
+}
+
 // LabelCount is how many stills from a camera people have corrected.
 func (r *VisionRepo) LabelCount(cameraKey string) int {
 	var n int

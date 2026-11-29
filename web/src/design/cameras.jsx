@@ -385,9 +385,25 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
     store.savePlants(capture.id, plants).then((r) => { setPv(r); setEdit(null); setNote('Saved. ' + plants.length + (plants.length === 1 ? ' plant' : ' plants') + ' in this picture.'); onLogged(); })
       .catch((e) => setNote((e && e.message) || 'Could not save the correction.')).finally(() => setSaving(false));
   };
+  // A carried correction (the last one from an earlier still) is not this
+  // still's own: going back to the camera's boxes saves those instead.
+  const carried = !!(pv && pv.corrected && pv.corrected.carried_from);
+  const strip = (list) => list.map(({ x, y, w, h, kind, elong, fill, species }) => {
+    const out = { x, y, w, h };
+    if (kind) out.kind = kind;
+    if (elong) out.elong = elong;
+    if (fill) out.fill = fill;
+    if (species) out.species = species;
+    return out;
+  });
+  const keepCarried = () => {
+    setSaving(true);
+    store.savePlants(capture.id, strip(pv.corrected.plants)).then((r) => { setPv(r); setNote('Kept for this picture.'); onLogged(); })
+      .catch((e) => setNote((e && e.message) || 'Could not save the correction.')).finally(() => setSaving(false));
+  };
   const reset = () => {
     setSaving(true);
-    store.resetPlants(capture.id).then((r) => { setPv(r); setEdit(null); setNote('Back to what the camera found.'); onLogged(); })
+    (carried ? store.savePlants(capture.id, strip(pv.found)) : store.resetPlants(capture.id)).then((r) => { setPv(r); setEdit(null); setNote('Back to what the camera found.'); onLogged(); })
       .catch((e) => setNote((e && e.message) || 'Could not undo the correction.')).finally(() => setSaving(false));
   };
   const plantCount = (list) => list.length + (list.length === 1 ? ' plant' : ' plants');
@@ -429,13 +445,16 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
           <div className="cm-plantbar">
             <label className="cm-check"><input type="checkbox" checked={showPlants} onChange={(e) => setShowPlants(e.target.checked)} disabled={!!edit}/> Show plants</label>
             {view === 'stills' && pv && !edit && (
-              <span className="cm-count">{pv.corrected
+              <span className="cm-count">{carried
+                ? 'Your correction from ' + dayAndClock(pv.corrected.carried_from_at) + ' carried over: ' + plantCount(pv.corrected.plants) + ' · camera found ' + pv.found.length
+                : pv.corrected
                 ? 'Corrected to ' + plantCount(pv.corrected.plants) + ' by ' + pv.corrected.labeled_by + ' · camera found ' + pv.found.length
                 : 'Camera found ' + plantCount(pv.found)}</span>
             )}
             {view === 'stills' && pv && canLog && !edit && capture && capture.has_image && (
               <span className="cm-acts">
                 <button className="fx-btn" onClick={startEdit}>Correct</button>
+                {carried && <button className="fx-btn" disabled={saving} onClick={keepCarried}>Looks right</button>}
                 {pv.corrected && <button className="fx-btn" disabled={saving} onClick={reset}>Use the camera's boxes</button>}
               </span>
             )}

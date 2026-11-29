@@ -95,6 +95,13 @@ type correctedView struct {
 	Plants    []visionPlant `json:"plants"`
 	LabeledBy string        `json:"labeled_by"`
 	LabeledAt string        `json:"labeled_at"`
+	// CarriedFrom is set when this still has no correction of its own and the
+	// list shown is the person's last correction on an earlier still from the
+	// same camera (2026-11-29: Austin corrected last night's stills and found
+	// the morning's stills back to the camera's guesses). Saving makes it
+	// this still's own.
+	CarriedFrom   int64  `json:"carried_from,omitempty"`
+	CarriedFromAt string `json:"carried_from_at,omitempty"`
 }
 
 func (s *Server) plantsFor(c *storage.VisionCapture) plantsView {
@@ -106,6 +113,12 @@ func (s *Server) plantsFor(c *storage.VisionCapture) plantsView {
 				list = []visionPlant{}
 			}
 			v.Corrected = &correctedView{Plants: list, LabeledBy: l.LabeledBy, LabeledAt: l.LabeledAt}
+		}
+	} else if l, at, err := s.vision.LatestLabelBefore(c.CameraKey, c.CapturedAt); err == nil && l != nil {
+		var list []visionPlant
+		if json.Unmarshal([]byte(l.PlantsJSON), &list) == nil && list != nil {
+			v.Corrected = &correctedView{Plants: list, LabeledBy: l.LabeledBy, LabeledAt: l.LabeledAt,
+				CarriedFrom: l.CaptureID, CarriedFromAt: at}
 		}
 	}
 	zone := ""

@@ -69,8 +69,10 @@ func (s *Server) handleVisionTrainingSet(w http.ResponseWriter, r *http.Request)
 			var list []visionPlant
 			source := ""
 			switch {
-			case v.Corrected != nil:
+			case v.Corrected != nil && v.Corrected.CarriedFrom == 0:
 				list, source = v.Corrected.Plants, "person"
+			case v.Corrected != nil:
+				continue // carried from an earlier still, not checked against this one
 			case v.AI != nil && v.AI.Result != nil:
 				list, source = v.Found, "vision model"
 			default:
