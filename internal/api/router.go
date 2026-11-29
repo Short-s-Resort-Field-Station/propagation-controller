@@ -3,12 +3,14 @@ package api
 import (
 	"database/sql"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/rs/zerolog"
 
+	"propagation-controller/internal/assess"
 	"propagation-controller/internal/auth"
 	"propagation-controller/internal/bus"
 	"propagation-controller/internal/devices"
@@ -46,6 +48,11 @@ type Server struct {
 	vision       *storage.VisionRepo
 	visionRT     visionRuntime
 	visionLive   liveStore
+	assessor     *assess.Assessor
+	aiKeyCheck   bool      // look for a key file (off in tests without a database)
+	aiKeyAt      time.Time // last time the key file was read
+	aiMu         sync.Mutex
+	aiRunning    map[int64]bool
 	dataDir      string
 	eventLog     *logging.EventLogger
 	push         *notify.Service
@@ -127,6 +134,12 @@ func newRouter(d Deps) chi.Router {
 		log:        d.Log,
 		startedAt:  time.Now(),
 		simulation: d.Simulation,
+		aiRunning:  map[int64]bool{},
+	}
+	if d.DB != nil {
+		s.aiKeyCheck = true
+		s.assessor = newAssessor()
+		s.aiKeyAt = time.Now()
 	}
 
 	// The camera watcher needs a database; the route-table tests build a
@@ -238,6 +251,8 @@ func newRouter(d Deps) chi.Router {
 		r.Get("/vision/water", s.handleVisionWater)
 		r.Put("/vision/captures/{id}/plants", s.handleVisionPutPlants)
 		r.Delete("/vision/captures/{id}/plants", s.handleVisionDeletePlants)
+		r.Post("/vision/captures/{id}/assess", s.handleVisionAssess)
+		r.Get("/vision/training-set.zip", s.handleVisionTrainingSet)
 		r.Get("/vision/series", s.handleVisionBatchSeries)
 		r.Post("/vision/capture-now", s.handleVisionCaptureNow)
 		r.Put("/vision/cameras/{key}", s.handleVisionPutCamera)

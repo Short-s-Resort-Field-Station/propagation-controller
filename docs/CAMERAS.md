@@ -98,6 +98,40 @@ and a camera that is unplugged is reopened when it comes back. The crop per
 camera is `[left, top, right, bottom]` as fractions of the frame, in
 `/etc/shelfwatch.json`.
 
+## Naming the plants
+
+Each shelf has up to two species recorded on it (Shelf Management). The
+plant finder reports each plant's shape; on a shelf with one grass, long
+narrow green plants are the grass and broad or pink ones the other species.
+Two broad-leaved species cannot be told apart by shape, so those stay
+"unsure". In order of precedence: a name a person gives, a name the vision
+model gives with medium or high confidence, the shape rule.
+
+## Vision model
+
+With a key in `/etc/propagation-controller/anthropic.key` (root:propagation,
+640; installed with `sudo sh set-anthropic-key.sh`, picked up within a minute),
+each timed still goes to Claude (`claude-opus-5-5`) with the numbered boxes
+drawn on, the shelf's species, its moisture and band, and its last watering.
+It returns, per box, a species (from the shelf's list or "unsure"), its
+confidence, a health reading and a note; boxes that are not plants; plants
+it sees with no box; and a short summary with concerns. About four stills a
+day per camera. Signed-in only. Setting `ai_assess` switches it off.
+
+## Water response
+
+Every ten minutes while the lights are on the camera box posts each tray's
+leaf cover (numbers only, `POST /vision/measures`). `GET /vision/water`
+charts it against the shelf's soil moisture and waterings and gives each
+watering a before/after.
+
+## Training a model for the Nano
+
+`GET /vision/training-set.zip` (Steward) exports every still checked by a
+person or the vision model in the YOLO layout (`images/`, `labels/`,
+`classes.txt`, `manifest.json`). Train a small detector on a GPU machine,
+convert it for the Jetson, and the per-picture model calls can stop.
+
 ## Storage
 
 The record is kept so the Piconium is never loaded (Austin, 2026-11-28):

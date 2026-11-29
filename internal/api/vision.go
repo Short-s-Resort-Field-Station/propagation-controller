@@ -46,6 +46,8 @@ type visionSettings struct {
 	PlantsLostAlert int `json:"plants_lost_alert"`
 	GreenDropPct    int `json:"green_drop_pct"`
 	SilentMinutes   int `json:"silent_minutes"`
+	// AIAssess has the vision model read each timed still (needs a key).
+	AIAssess bool `json:"ai_assess"`
 }
 
 func defaultVisionSettings() visionSettings {
@@ -55,7 +57,7 @@ func defaultVisionSettings() visionSettings {
 	// days, then one a day per camera. Measuring happens on the camera box.
 	// Silence is judged over six hours: two missed stills.
 	return visionSettings{Enabled: true, IntervalMinutes: 150, OnlyWhenLit: true, KeepDays: 14,
-		PlantsLostAlert: 2, GreenDropPct: 30, SilentMinutes: 360}
+		PlantsLostAlert: 2, GreenDropPct: 30, SilentMinutes: 360, AIAssess: true}
 }
 
 func (v visionSettings) validate() error {
@@ -587,6 +589,9 @@ func (s *Server) handleVisionIngest(w http.ResponseWriter, r *http.Request) {
 
 	s.visionEvaluate(*cam, obs, at)
 	s.visionPrune(now)
+	if img != nil && s.ai() != nil && s.visionSettings().AIAssess && len(meta.Plants) > 0 {
+		go s.runAssessment(id)
+	}
 	if s.bus != nil {
 		s.bus.Publish("vision_capture", map[string]any{"camera_key": cam.CameraKey, "capture_id": id})
 	}

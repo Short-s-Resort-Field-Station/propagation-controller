@@ -57,6 +57,8 @@ func newVisionServer(t *testing.T) (*Server, http.Handler) {
 		r.Get("/vision/captures/{id}", s.handleVisionCapture)
 		r.Put("/vision/captures/{id}/plants", s.handleVisionPutPlants)
 		r.Delete("/vision/captures/{id}/plants", s.handleVisionDeletePlants)
+		r.Post("/vision/captures/{id}/assess", s.handleVisionAssess)
+		r.Get("/vision/training-set.zip", s.handleVisionTrainingSet)
 		r.Post("/vision/capture-now", s.handleVisionCaptureNow)
 		r.Put("/vision/cameras/{key}", s.handleVisionPutCamera)
 		r.Get("/vision/devices", s.handleVisionDevices)

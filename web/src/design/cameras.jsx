@@ -113,8 +113,10 @@ function labelsFor(list, names, cands, editing) {
     }
     const n = names && names[i];
     if (!n) return null;
-    return { text: n.species ? shortName(n.species) : '?', cls: speciesClass(n.species, cands) + (n.why === 'named by a person' ? ' named' : ''),
-      title: (n.species || 'unsure') + ' · ' + n.why };
+    const sick = n.health && n.health !== 'healthy' && n.health !== 'unclear';
+    return { text: (n.species ? shortName(n.species) : '?') + (sick ? ' !' : ''),
+      cls: speciesClass(n.species, cands) + (n.why === 'named by a person' ? ' named' : '') + (sick ? ' sick' : ''),
+      title: [n.species || 'unsure', n.why, n.health, n.note].filter(Boolean).join(' · ') };
   });
 }
 
@@ -164,6 +166,38 @@ function WaterChart({ data }) {
       {ms.length > 1 && <path className="leaf" d={path(ms.map((m) => [x(m.at), yl(m.leaf_pct)]))}/>}
       {ms.length === 1 && <circle className="leafdot" cx={x(ms[0].at)} cy={yl(ms[0].leaf_pct)} r="3"/>}
     </svg>
+  );
+}
+
+// AiPanel: what the vision model made of a still. Signed-in only.
+const HEALTH_WORDS = { wilting: 'wilting', yellowing: 'yellowing', browning: 'browning', damaged: 'damaged', dead: 'dead' };
+function AiPanel({ ai, names, canAsk, onAsk, asking }) {
+  if (!ai) return null;
+  if (!ai.available && !ai.result) {
+    return <div className="cm-ai"><span className="fx-k">Vision model</span><div className="ctrl-note">No vision model key is installed on the controller, so stills are read by the colour finder only.</div></div>;
+  }
+  const r = ai.result;
+  const flagged = (names || []).map((n, i) => ({ n, i })).filter(({ n }) => HEALTH_WORDS[n.health]);
+  return (
+    <div className="cm-ai">
+      <div className="cm-aihd"><span className="fx-k">Vision model{ai.model ? ' · ' + ai.model : ''}</span>
+        <span className="cm-count">{ai.running || asking ? 'Reading the picture…' : ai.at ? 'read ' + hm(ai.at) + (ai.cost_usd ? ' · $' + ai.cost_usd.toFixed(3) : '') : 'not read yet'}</span></div>
+      {ai.error && <div className="ro-note">The vision model could not read this still: {ai.error}</div>}
+      {r && <p className="cm-aisum">{r.summary}</p>}
+      {r && r.concerns && r.concerns.length > 0 && (
+        <ul className="cm-aiconcerns">{r.concerns.map((c, i) => <li key={i}>{c}</li>)}</ul>
+      )}
+      {flagged.length > 0 && (
+        <div className="cm-aiflags">{flagged.map(({ n, i }) => (
+          <span key={i} className="cm-aiflag">#{i + 1} {n.species || 'unsure'} · {n.health}{n.note ? ' · ' + n.note : ''}</span>
+        ))}</div>
+      )}
+      {r && (r.missed_plants > 0 || (r.not_plant_boxes || []).length > 0) && (
+        <div className="ctrl-note">{r.missed_plants > 0 ? 'It sees ' + r.missed_plants + ' plant' + (r.missed_plants === 1 ? '' : 's') + ' with no box. ' : ''}
+          {(r.not_plant_boxes || []).length > 0 ? 'Boxes it says are not plants: ' + r.not_plant_boxes.map((n) => '#' + n).join(', ') + '.' : ''}</div>
+      )}
+      {canAsk && ai.available && <div className="cm-acts"><button className="fx-btn" disabled={ai.running || asking} onClick={onAsk}>{ai.at ? 'Ask the vision model again' : 'Ask the vision model'}</button></div>}
+    </div>
   );
 }
 
@@ -301,6 +335,25 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
 
   const capture = shown ? shown.capture : cam.latest;
   const [pv, setPv] = useCapturePlants(store, insights && view === 'stills' && capture ? capture.id : 0);
+  const [asking, setAsking] = React.useState(false);
+  const ask = () => {
+    setAsking(true); setNote('');
+    store.assess(capture.id).catch((e) => { setNote((e && e.message) || 'Could not ask the vision model.'); setAsking(false); });
+  };
+  // While the model is reading, re-read the still every few seconds.
+  const aiBusy = !!(pv && pv.ai && pv.ai.running) || asking;
+  React.useEffect(() => {
+    if (!aiBusy || !capture) return undefined;
+    const started = Date.now();
+    const t = setInterval(() => {
+      store.capture(capture.id).then((r) => {
+        if (!r.plants) return;
+        setPv(r.plants);
+        if (!r.plants.ai || !r.plants.ai.running) { if (Date.now() - started > 4000) setAsking(false); }
+      }).catch(() => {});
+    }, 4000);
+    return () => clearInterval(t);
+  }, [aiBusy, capture && capture.id]); // eslint-disable-line react-hooks/exhaustive-deps
   React.useEffect(() => { setEdit(null); }, [capture && capture.id, view]);
   const cands = (pv && pv.candidates) || [];
   const current = pv ? (pv.corrected ? pv.corrected.plants : pv.found).map((x, i) => ({
@@ -409,6 +462,7 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
             <span className="cm-when">{at === 0 ? 'Newest' : list && list[at] ? dayAndClock(list[at].captured_at) : ''}</span>
           </div>
         )}
+        {insights && view === 'stills' && pv && !edit && <AiPanel ai={pv.ai} names={pv.names} canAsk={canLog} onAsk={ask} asking={asking}/>}
         {insights && store.water && <WaterPanel cam={cam} store={store}/>}
         {!shown && (cam.trays_missing || []).length > 0 && capture && (
           <div className="ro-note">The camera could not find {cam.trays_missing.join(', ')} in the newest picture, so {cam.trays_missing.length === 1 ? 'it was' : 'they were'} not counted.</div>

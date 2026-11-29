@@ -1,13 +1,16 @@
 package api
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"propagation-controller/internal/assess"
 	"propagation-controller/internal/storage"
 )
 
@@ -82,5 +85,92 @@ func TestVisionMeasuresAndWater(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &got)
 	if w.Code != 200 || len(got.Measures) != 3 || got.Measures[0].LeafPct != 12.5 {
 		t.Fatalf("water chart: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// TestAINames: the vision model's confident species wins over the shape
+// rule, a low-confidence one does not, a person's name wins over both, and a
+// box it calls not-a-plant is marked.
+func TestAINames(t *testing.T) {
+	cands := []shelfSpecies{{Name: "Texas Mountain Laurel"}, {Name: "Chickasaw Plum"}}
+	plants := []visionPlant{{}, {}, {Species: "Chickasaw Plum"}, {}}
+	names := namePlants(cands, plants)
+	r := &assess.Result{
+		Plants: []assess.PlantReading{
+			{N: 1, Species: "texas mountain laurel", Confidence: "high", Health: "healthy", Note: "glossy pinnate leaves"},
+			{N: 2, Species: "Chickasaw Plum", Confidence: "low", Health: "wilting", Note: "drooping"},
+			{N: 3, Species: "Texas Mountain Laurel", Confidence: "high", Health: "healthy"},
+		},
+		NotPlantBoxes: []int{4},
+	}
+	got := aiNames(names, plants, r, cands)
+	if got[0].Species != "Texas Mountain Laurel" || !got[0].Sure || got[0].Note == "" {
+		t.Errorf("confident model name should win: %+v", got[0])
+	}
+	if got[1].Species != "" || got[1].Health != "wilting" {
+		t.Errorf("low confidence must not name, but health still shows: %+v", got[1])
+	}
+	if got[2].Species != "Chickasaw Plum" || got[2].Why != "named by a person" {
+		t.Errorf("a person's name must win over the model: %+v", got[2])
+	}
+	if got[3].Why != "vision model: not a plant" {
+		t.Errorf("not-a-plant box not marked: %+v", got[3])
+	}
+}
+
+// TestAssessWithoutKey: asking for an assessment with no key installed says so.
+func TestAssessWithoutKey(t *testing.T) {
+	s, h := newVisionServer(t)
+	s.aiRunning = map[int64]bool{}
+	token := setupCamera(t, h)
+	w := upload(h, token, visitor, time.Now(), [2]int{16, 16}, 20, tinyJPEG)
+	var made struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &made)
+	if w := doJSON(h, "POST", "/vision/captures/"+itoa(made.ID)+"/assess", rack, ""); w.Code != http.StatusConflict {
+		t.Fatalf("assess without a key: want 409, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(h, "POST", "/vision/captures/"+itoa(made.ID)+"/assess", visitor, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("visitor assess: want 401, got %d", w.Code)
+	}
+}
+
+// TestTrainingSet: only checked stills go in, in the YOLO layout, Steward only.
+func TestTrainingSet(t *testing.T) {
+	_, h := newVisionServer(t)
+	token := setupCamera(t, h)
+	// Two stills; only the second gets a person's correction.
+	for i := 0; i < 2; i++ {
+		upload(h, token, visitor, time.Now().Add(time.Duration(i)*time.Minute), [2]int{16, 16}, 20, tinyJPEG)
+	}
+	if w := doJSON(h, "PUT", "/vision/captures/2/plants", rack,
+		`{"plants":[{"x":0.1,"y":0.1,"w":0.2,"h":0.2,"species":"Buttonbush"},{"x":0.5,"y":0.5,"w":0.1,"h":0.1}]}`); w.Code != 200 {
+		t.Fatalf("correction: %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(h, "GET", "/vision/training-set.zip", visitor, ""); w.Code != http.StatusForbidden {
+		t.Fatalf("visitor export: want 403, got %d", w.Code)
+	}
+	w := doJSON(h, "GET", "/vision/training-set.zip", rack, "")
+	if w.Code != 200 {
+		t.Fatalf("export: %d %s", w.Code, w.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		files[f.Name] = string(b)
+	}
+	if _, ok := files["images/1.jpg"]; ok {
+		t.Error("an unchecked still must not be exported")
+	}
+	if files["classes.txt"] != "plant\nButtonbush\n" {
+		t.Errorf("classes: %q", files["classes.txt"])
+	}
+	if files["labels/2.txt"] != "1 0.20000 0.20000 0.20000 0.20000\n0 0.55000 0.55000 0.10000 0.10000\n" {
+		t.Errorf("labels: %q", files["labels/2.txt"])
 	}
 }

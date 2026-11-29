@@ -42,6 +42,9 @@ type plantName struct {
 	Species string `json:"species"` // "" when unsure
 	Sure    bool   `json:"sure"`
 	Why     string `json:"why"`
+	// From the vision model, when it has read the still.
+	Health string `json:"health,omitempty"`
+	Note   string `json:"note,omitempty"`
 }
 
 // candidatesFor reads the species recorded on the camera's shelf.
@@ -109,11 +112,11 @@ func namePlants(cands []shelfSpecies, plants []visionPlant) []plantName {
 	for i, p := range plants {
 		switch {
 		case p.Species != "":
-			out[i] = plantName{p.Species, true, "named by a person"}
+			out[i] = plantName{Species: p.Species, Sure: true, Why: "named by a person"}
 		case len(cands) == 0:
-			out[i] = plantName{"", false, "no species is recorded for this shelf"}
+			out[i] = plantName{Why: "no species is recorded for this shelf"}
 		case len(cands) == 1:
-			out[i] = plantName{cands[0].Name, true, "the only species recorded on this shelf"}
+			out[i] = plantName{Species: cands[0].Name, Sure: true, Why: "the only species recorded on this shelf"}
 		case len(grass) == 1 && len(broad) == 1 && p.Elong != nil:
 			e, f := *p.Elong, 1.0
 			if p.Fill != nil {
@@ -123,16 +126,16 @@ func namePlants(cands []shelfSpecies, plants []visionPlant) []plantName {
 			case p.Kind == "pink":
 				// The grasses on these shelves are never pink; a long pink
 				// leaf is a broad-leaved seedling's (seen on Shelf 2).
-				out[i] = plantName{broad[0].Name, true, "pink leaves: not the grass"}
+				out[i] = plantName{Species: broad[0].Name, Sure: true, Why: "pink leaves: not the grass"}
 			case e >= grassElong && f <= grassFill:
-				out[i] = plantName{grass[0].Name, true, fmt.Sprintf("long, narrow leaves (%.1f times longer than wide): the shelf's grass", e)}
+				out[i] = plantName{Species: grass[0].Name, Sure: true, Why: fmt.Sprintf("long, narrow leaves (%.1f times longer than wide): the shelf's grass", e)}
 			case e <= broadElong:
-				out[i] = plantName{broad[0].Name, true, fmt.Sprintf("broad leaves (%.1f times longer than wide): not the grass", e)}
+				out[i] = plantName{Species: broad[0].Name, Sure: true, Why: fmt.Sprintf("broad leaves (%.1f times longer than wide): not the grass", e)}
 			default:
-				out[i] = plantName{"", false, fmt.Sprintf("shape in between (%.1f times longer than wide): %s", e, names(cands))}
+				out[i] = plantName{Why: fmt.Sprintf("shape in between (%.1f times longer than wide): %s", e, names(cands))}
 			}
 		default:
-			out[i] = plantName{"", false, "the camera cannot tell " + names(cands) + " apart by shape yet; name it to teach it"}
+			out[i] = plantName{Why: "the camera cannot tell " + names(cands) + " apart by shape yet; name it to teach it"}
 		}
 	}
 	return out

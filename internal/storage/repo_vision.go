@@ -469,3 +469,43 @@ func (r *VisionRepo) PruneMeasures(before string) error {
 	_, err := r.db.Exec(`DELETE FROM vision_measures WHERE at < ?`, before)
 	return err
 }
+
+// ---- vision-model assessments -----------------------------------------------------
+
+type VisionAssessment struct {
+	CaptureID    int64  `json:"capture_id"`
+	Model        string `json:"model"`
+	ResultJSON   string `json:"-"`
+	Error        string `json:"error,omitempty"`
+	InputTokens  int64  `json:"input_tokens"`
+	OutputTokens int64  `json:"output_tokens"`
+	CreatedAt    string `json:"created_at"`
+}
+
+func (r *VisionRepo) SaveAssessment(a VisionAssessment) error {
+	_, err := r.db.Exec(`INSERT INTO vision_assessments (capture_id, model, result_json, error, input_tokens, output_tokens, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(capture_id) DO UPDATE SET model = excluded.model, result_json = excluded.result_json,
+			error = excluded.error, input_tokens = excluded.input_tokens, output_tokens = excluded.output_tokens,
+			created_at = excluded.created_at`,
+		a.CaptureID, a.Model, a.ResultJSON, a.Error, a.InputTokens, a.OutputTokens, a.CreatedAt)
+	return err
+}
+
+func (r *VisionRepo) Assessment(captureID int64) (*VisionAssessment, error) {
+	var a VisionAssessment
+	err := r.db.QueryRow(`SELECT capture_id, model, result_json, error, input_tokens, output_tokens, created_at
+		FROM vision_assessments WHERE capture_id = ?`, captureID).
+		Scan(&a.CaptureID, &a.Model, &a.ResultJSON, &a.Error, &a.InputTokens, &a.OutputTokens, &a.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &a, err
+}
+
+// AssessmentTotals is how many assessments ran since a time and their tokens.
+func (r *VisionRepo) AssessmentTotals(since string) (n int, in, out int64) {
+	_ = r.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+		FROM vision_assessments WHERE created_at >= ?`, since).Scan(&n, &in, &out)
+	return
+}

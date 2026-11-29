@@ -160,7 +160,7 @@ function App() {
     status: api.vision, captures: api.visionCaptures, capture: api.visionCapture, imageUrl: visionImageUrl, liveUrl: visionLiveUrl,
     captureNow: api.visionCaptureNow, ackAlert: api.visionAckAlert,
     livePlants: api.visionLivePlants, savePlants: api.visionPutPlants, resetPlants: api.visionDeletePlants,
-    water: api.visionWater,
+    water: api.visionWater, assess: api.visionAssess,
     saveCamera: api.visionSaveCamera, deleteCamera: api.visionDeleteCamera,
     saveSettings: (vision) => api.putSettings({ vision }),
     devices: api.visionDevices, createDevice: api.visionCreateDevice, deleteDevice: api.visionDeleteDevice,

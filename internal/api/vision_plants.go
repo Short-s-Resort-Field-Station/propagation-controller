@@ -87,6 +87,8 @@ type plantsView struct {
 	Names      []plantName    `json:"names"`
 	Tally      map[string]int `json:"tally"`
 	Candidates []shelfSpecies `json:"candidates"`
+	// The vision model's reading of the still (signed-in reads only).
+	AI *aiView `json:"ai,omitempty"`
 }
 
 type correctedView struct {
@@ -116,6 +118,12 @@ func (s *Server) plantsFor(c *storage.VisionCapture) plantsView {
 		shown = v.Corrected.Plants
 	}
 	v.Names = namePlants(v.Candidates, shown)
+	v.AI = s.aiFor(c.ID)
+	if v.Corrected == nil && v.AI.Result != nil {
+		// The model numbered the camera's own boxes; its reading applies to
+		// them, not to a person's corrected list.
+		v.Names = aiNames(v.Names, shown, v.AI.Result, v.Candidates)
+	}
 	v.Tally = tally(v.Names)
 	return v
 }
