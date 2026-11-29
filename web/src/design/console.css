@@ -341,3 +341,19 @@ body.console .box-panel, .box-panel { margin-top: 18px; }
 .cm-livebar { display: flex; align-items: center; gap: 8px; margin-top: 6px; font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.04em; }
 .cm-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rule); flex: none; }
 .cm-dot.on { background: var(--oxblood, #8A2E22); }
+/* Plant boxes (2026-11-28) */
+.cm-frame { position: relative; }
+.cm-plants { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.cm-plants.editing { pointer-events: auto; cursor: crosshair; touch-action: none; }
+.cm-plants.editing .cm-box { cursor: pointer; }
+.cm-box { fill: transparent; stroke-width: 2px; }
+.cm-box.green { stroke: #8FD18A; }
+.cm-box.pink { stroke: #F0A0C4; }
+.cm-box.added { stroke: #7DC4E8; stroke-dasharray: 6 3; }
+.cm-box.rejected { stroke: #E0705A; stroke-dasharray: 3 3; fill: rgba(224, 112, 90, 0.18); }
+.cm-plantbar, .cm-editbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 10px; }
+.cm-editbar { flex-direction: column; align-items: flex-start; }
+.cm-check { display: inline-flex; align-items: center; gap: 6px; font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.04em; cursor: pointer; }
+.cm-count { font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.04em; }
+.cm-livebar .cm-count { margin-left: auto; }
+.cm-acts { display: inline-flex; flex-wrap: wrap; gap: 8px; }

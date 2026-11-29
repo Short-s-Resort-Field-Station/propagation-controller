@@ -252,7 +252,8 @@ func (r *VisionRepo) ExpiredImages(before string) ([]VisionCapture, error) {
 	rows, err := r.db.Query(`SELECT `+visionCapCols+` FROM vision_captures c
 		WHERE image_file != '' AND captured_at < ?
 		AND id NOT IN (SELECT MIN(id) FROM vision_captures WHERE image_file != ''
-			GROUP BY camera_key, substr(captured_at, 1, 10))`, before)
+			GROUP BY camera_key, substr(captured_at, 1, 10))
+		AND id NOT IN (SELECT capture_id FROM vision_labels)`, before)
 	if err != nil {
 		return nil, err
 	}
@@ -266,6 +267,48 @@ func (r *VisionRepo) ExpiredImages(before string) ([]VisionCapture, error) {
 		out = append(out, *c)
 	}
 	return out, rows.Err()
+}
+
+// ---- plant corrections ---------------------------------------------------------
+
+// VisionLabel is a person's corrected list of plants for one still.
+type VisionLabel struct {
+	CaptureID  int64  `json:"capture_id"`
+	PlantsJSON string `json:"-"`
+	LabeledBy  string `json:"labeled_by"`
+	LabeledAt  string `json:"labeled_at"`
+}
+
+func (r *VisionRepo) SaveLabel(l VisionLabel) error {
+	_, err := r.db.Exec(`INSERT INTO vision_labels (capture_id, plants_json, labeled_by, labeled_at)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT(capture_id) DO UPDATE SET plants_json = excluded.plants_json,
+			labeled_by = excluded.labeled_by, labeled_at = excluded.labeled_at`,
+		l.CaptureID, l.PlantsJSON, l.LabeledBy, l.LabeledAt)
+	return err
+}
+
+func (r *VisionRepo) DeleteLabel(captureID int64) error {
+	_, err := r.db.Exec(`DELETE FROM vision_labels WHERE capture_id = ?`, captureID)
+	return err
+}
+
+func (r *VisionRepo) Label(captureID int64) (*VisionLabel, error) {
+	var l VisionLabel
+	err := r.db.QueryRow(`SELECT capture_id, plants_json, labeled_by, labeled_at FROM vision_labels WHERE capture_id = ?`,
+		captureID).Scan(&l.CaptureID, &l.PlantsJSON, &l.LabeledBy, &l.LabeledAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &l, err
+}
+
+// LabelCount is how many stills from a camera people have corrected.
+func (r *VisionRepo) LabelCount(cameraKey string) int {
+	var n int
+	_ = r.db.QueryRow(`SELECT COUNT(*) FROM vision_labels l JOIN vision_captures c ON c.id = l.capture_id
+		WHERE c.camera_key = ?`, cameraKey).Scan(&n)
+	return n
 }
 
 // ---- alerts -----------------------------------------------------------------

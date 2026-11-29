@@ -33,6 +33,66 @@ function Field({ k, children, wide }) {
   return <label className={'bt-field' + (wide ? ' wide' : '')}><span className="fx-k">{k}</span>{children}</label>;
 }
 
+// ---- plant boxes ----------------------------------------------------------------
+
+// Austin, 2026-11-28: "I would like to see the AI overlay that identifies each
+// plant. Can I have a UI where I can correct the ai?" The camera box finds
+// plants by leaf colour and sends one box per plant; boxes are fractions of
+// the picture, drawn here on an SVG laid over it. Signed-in only.
+//
+// Editing: tap a box to reject it (tap again to keep it), drag on the picture
+// to draw a plant the camera missed. Saving keeps the corrected list for that
+// picture; corrected pictures are kept for good to train a better finder.
+
+const MIN_BOX = 0.015; // a drawn box smaller than this share of the picture is a stray tap
+
+function PlantLayer({ plants, editing, onToggle, onDraw }) {
+  const svg = React.useRef(null);
+  const [drag, setDrag] = React.useState(null); // {x0,y0,x1,y1} while drawing
+  const at = (e) => {
+    const r = svg.current.getBoundingClientRect();
+    return [Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (e.clientY - r.top) / r.height))];
+  };
+  const down = (e) => {
+    if (!editing) return;
+    e.preventDefault();
+    svg.current.setPointerCapture(e.pointerId);
+    const [x, y] = at(e); setDrag({ x0: x, y0: y, x1: x, y1: y });
+  };
+  const move = (e) => { if (drag) { const [x, y] = at(e); setDrag({ ...drag, x1: x, y1: y }); } };
+  const up = () => {
+    if (!drag) return;
+    const b = { x: Math.min(drag.x0, drag.x1), y: Math.min(drag.y0, drag.y1), w: Math.abs(drag.x1 - drag.x0), h: Math.abs(drag.y1 - drag.y0) };
+    setDrag(null);
+    if (b.w >= MIN_BOX && b.h >= MIN_BOX) onDraw(b);
+  };
+  return (
+    <svg ref={svg} className={'cm-plants' + (editing ? ' editing' : '')} viewBox="0 0 1 1" preserveAspectRatio="none"
+      onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={() => setDrag(null)}>
+      {plants.map((p, i) => (
+        <rect key={i} x={p.x} y={p.y} width={p.w} height={p.h} vectorEffect="non-scaling-stroke"
+          className={'cm-box ' + (p.state === 'rejected' ? 'rejected' : p.state === 'added' ? 'added' : p.kind === 'pink' ? 'pink' : 'green')}
+          onPointerDown={editing ? (e) => { e.stopPropagation(); onToggle(i); } : undefined}/>
+      ))}
+      {drag && <rect x={Math.min(drag.x0, drag.x1)} y={Math.min(drag.y0, drag.y1)} width={Math.abs(drag.x1 - drag.x0)}
+        height={Math.abs(drag.y1 - drag.y0)} className="cm-box added" vectorEffect="non-scaling-stroke"/>}
+    </svg>
+  );
+}
+
+// The plants panel under a stored picture: counts, overlay switch, and the
+// correction editor for Growers.
+function useCapturePlants(store, captureId) {
+  const [v, setV] = React.useState(null); // { found, corrected }
+  React.useEffect(() => {
+    if (!captureId) { setV(null); return undefined; }
+    let live = true;
+    store.capture(captureId).then((r) => { if (live) setV(r.plants || null); }).catch(() => { if (live) setV(null); });
+    return () => { live = false; };
+  }, [store, captureId]);
+  return [v, setV];
+}
+
 // ---- live view ----------------------------------------------------------------
 
 // A camera is live when its last live frame is under a minute old.
@@ -42,8 +102,9 @@ const isLive = (cam) => !!cam.live_at && Date.now() - new Date(cam.live_at).getT
 // visible. Each frame is loaded off-screen and swapped in when complete, so
 // the picture never flashes blank. Polling is what tells the camera box
 // someone is watching (it then sends every couple of seconds).
-function LiveView({ cam, store, onBig }) {
+function LiveView({ cam, store, onBig, showPlants }) {
   const [src, setSrc] = React.useState('');
+  const [plants, setPlants] = React.useState([]);
   const [at, setAt] = React.useState(0);
   const [lost, setLost] = React.useState(false);
   React.useEffect(() => {
@@ -53,20 +114,31 @@ function LiveView({ cam, store, onBig }) {
       if (document.visibilityState === 'hidden') { next(2000); return; }
       const url = store.liveUrl(cam.camera_key);
       const img = new Image();
-      img.onload = () => { if (stop) return; setSrc(url); setAt(Date.now()); setLost(false); next(1000); };
+      img.onload = () => {
+        if (stop) return;
+        setSrc(url); setAt(Date.now()); setLost(false);
+        if (showPlants && store.livePlants) {
+          store.livePlants(cam.camera_key).then((r) => { if (!stop) setPlants(r.plants || []); }).catch(() => {});
+        }
+        next(1000);
+      };
       img.onerror = () => { if (stop) return; setLost(true); next(4000); };
       img.src = url;
     }
     load();
     return () => { stop = true; clearTimeout(timer); };
-  }, [cam.camera_key, store]);
+  }, [cam.camera_key, store, showPlants]);
   return (
     <div className="cm-live">
       {src
-        ? <img className="cm-img" src={src} alt={'Live view of ' + cam.name} onClick={() => onBig(src)}/>
+        ? <div className="cm-frame">
+            <img className="cm-img" src={src} alt={'Live view of ' + cam.name} onClick={() => onBig(src)}/>
+            {showPlants && <PlantLayer plants={plants} editing={false}/>}
+          </div>
         : <div className="cm-noimg">{lost ? 'The camera is not sending a live view right now.' : 'Connecting to the camera…'}</div>}
       <div className="cm-livebar"><span className={'cm-dot' + (src && !lost ? ' on' : '')}></span>
-        {src && !lost ? 'Live · ' + new Date(at).toLocaleTimeString() : lost && src ? 'Live view paused · last frame ' + new Date(at).toLocaleTimeString() : 'Live'}</div>
+        {src && !lost ? 'Live · ' + new Date(at).toLocaleTimeString() : lost && src ? 'Live view paused · last frame ' + new Date(at).toLocaleTimeString() : 'Live'}
+        {showPlants && src ? <span className="cm-count">{plants.length} {plants.length === 1 ? 'plant' : 'plants'} found</span> : null}</div>
     </div>
   );
 }
@@ -74,6 +146,9 @@ function LiveView({ cam, store, onBig }) {
 // ---- one camera: picture, earlier pictures, per-batch rows --------------------
 
 function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
+  const [showPlants, setShowPlants] = React.useState(true);
+  const [edit, setEdit] = React.useState(null);    // working list while correcting
+  const [saving, setSaving] = React.useState(false);
   const [list, setList] = React.useState(null);   // earlier captures, newest first
   const [at, setAt] = React.useState(0);          // index into list; 0 = newest
   const [shown, setShown] = React.useState(null); // { capture, batches } for an earlier picture
@@ -99,6 +174,25 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
   };
 
   const capture = shown ? shown.capture : cam.latest;
+  const [pv, setPv] = useCapturePlants(store, insights && view === 'stills' && capture ? capture.id : 0);
+  React.useEffect(() => { setEdit(null); }, [capture && capture.id, view]);
+  const current = pv ? (pv.corrected ? pv.corrected.plants.map((x) => ({ ...x, state: 'kept' })) : pv.found.map((x) => ({ ...x, state: 'kept' }))) : [];
+  const startEdit = () => { setNote(''); setEdit(current); };
+  const toggle = (i) => setEdit((list) => list[i].state === 'added' ? list.filter((_, j) => j !== i)
+    : list.map((x, j) => j === i ? { ...x, state: x.state === 'rejected' ? 'kept' : 'rejected' } : x));
+  const draw = (b) => setEdit((list) => list.concat([{ ...b, state: 'added' }]));
+  const save = () => {
+    setSaving(true);
+    const plants = edit.filter((x) => x.state !== 'rejected').map(({ x, y, w, h, kind }) => (kind ? { x, y, w, h, kind } : { x, y, w, h }));
+    store.savePlants(capture.id, plants).then((r) => { setPv(r); setEdit(null); setNote('Saved. ' + plants.length + (plants.length === 1 ? ' plant' : ' plants') + ' in this picture.'); onLogged(); })
+      .catch((e) => setNote((e && e.message) || 'Could not save the correction.')).finally(() => setSaving(false));
+  };
+  const reset = () => {
+    setSaving(true);
+    store.resetPlants(capture.id).then((r) => { setPv(r); setEdit(null); setNote('Back to what the camera found.'); onLogged(); })
+      .catch((e) => setNote((e && e.message) || 'Could not undo the correction.')).finally(() => setSaving(false));
+  };
+  const plantCount = (list) => list.length + (list.length === 1 ? ' plant' : ' plants');
   const batches = shown ? (shown.batches || []) : (cam.batches || []);
   const where = shelfName(cam.zone_key);
   const logCount = (b) => {
@@ -123,10 +217,40 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
           </div>
         )}
         {view === 'live'
-          ? <LiveView cam={cam} store={store} onBig={setBig}/>
+          ? <LiveView cam={cam} store={store} onBig={setBig} showPlants={insights && showPlants}/>
           : capture && capture.has_image
-            ? <img className="cm-img" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name + ' taken ' + dayAndClock(capture.captured_at)} onClick={() => setBig(store.imageUrl(capture.id))}/>
+            ? <div className="cm-frame">
+                <img className="cm-img" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name + ' taken ' + dayAndClock(capture.captured_at)}
+                  onClick={edit ? undefined : () => setBig(store.imageUrl(capture.id))}/>
+                {insights && (showPlants || edit) && pv && <PlantLayer plants={edit || current} editing={!!edit} onToggle={toggle} onDraw={draw}/>}
+              </div>
             : <div className="cm-noimg">{capture ? 'The picture for this time is no longer kept. The numbers are.' : 'Waiting for the first picture from the camera box.'}</div>}
+        {insights && (
+          <div className="cm-plantbar">
+            <label className="cm-check"><input type="checkbox" checked={showPlants} onChange={(e) => setShowPlants(e.target.checked)} disabled={!!edit}/> Show plants</label>
+            {view === 'stills' && pv && !edit && (
+              <span className="cm-count">{pv.corrected
+                ? 'Corrected to ' + plantCount(pv.corrected.plants) + ' by ' + pv.corrected.labeled_by + ' · camera found ' + pv.found.length
+                : 'Camera found ' + plantCount(pv.found)}</span>
+            )}
+            {view === 'stills' && pv && canLog && !edit && capture && capture.has_image && (
+              <span className="cm-acts">
+                <button className="fx-btn" onClick={startEdit}>Correct</button>
+                {pv.corrected && <button className="fx-btn" disabled={saving} onClick={reset}>Use the camera's boxes</button>}
+              </span>
+            )}
+          </div>
+        )}
+        {edit && (
+          <div className="cm-editbar">
+            <div className="ctrl-note">Tap a box to reject it; tap again to keep it. Drag on the picture to draw a plant the camera missed.
+              {' '}{edit.filter((x) => x.state !== 'rejected').length} kept · {edit.filter((x) => x.state === 'rejected').length} rejected · {edit.filter((x) => x.state === 'added').length} drawn</div>
+            <div className="cm-acts">
+              <button className="fx-btn primary" disabled={saving} onClick={save}>Save</button>
+              <button className="fx-btn" disabled={saving} onClick={() => setEdit(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
         {view === 'stills' && latestId > 0 && (
           <div className="cm-scrub">
             <span className="fx-k">Earlier pictures</span>
@@ -152,7 +276,7 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
             </div>
           );
         })}
-        {insights && capture && batches.length === 0 && <div className="ctrl-note">No tray layout is set for this camera yet, so nothing is counted.</div>}
+        {insights && capture && batches.length === 0 && <div className="ctrl-note">No tray layout is set for this camera yet, so plants are not matched to batches.</div>}
         {note && <div className="ctrl-note">{note}</div>}
       </div>
       {big && (

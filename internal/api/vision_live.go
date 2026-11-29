@@ -33,6 +33,7 @@ type liveFrame struct {
 	jpeg      []byte
 	at        time.Time
 	watchedAt time.Time
+	plants    []visionPlant // boxes the camera box found in this frame
 }
 
 type liveStore struct {
@@ -40,7 +41,7 @@ type liveStore struct {
 	frames map[string]*liveFrame
 }
 
-func (l *liveStore) put(key string, jpeg []byte, now time.Time) (watching bool, accepted bool) {
+func (l *liveStore) put(key string, jpeg []byte, plants []visionPlant, now time.Time) (watching bool, accepted bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.frames == nil {
@@ -55,7 +56,7 @@ func (l *liveStore) put(key string, jpeg []byte, now time.Time) (watching bool, 
 	if now.Sub(f.at) < liveMinGap {
 		return watching, false // a box sending too fast is ignored, not refused
 	}
-	f.jpeg, f.at = jpeg, now
+	f.jpeg, f.at, f.plants = jpeg, now, plants
 	return watching, true
 }
 
@@ -73,6 +74,22 @@ func (l *liveStore) get(key string, now time.Time) ([]byte, time.Time) {
 	}
 	f.watchedAt = now
 	return f.jpeg, f.at
+}
+
+// plants returns the boxes found in the newest frame and when it arrived.
+// Reading them counts as watching, like reading the frame.
+func (l *liveStore) plants(key string) ([]visionPlant, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f := l.frames[key]
+	if f == nil {
+		return nil, time.Time{}
+	}
+	f.watchedAt = time.Now()
+	if f.plants == nil {
+		return []visionPlant{}, f.at
+	}
+	return f.plants, f.at
 }
 
 // lastAt reports when the newest frame for key arrived (zero if never).
@@ -117,7 +134,7 @@ func (s *Server) handleVisionLivePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "a live frame must be a JPEG")
 		return
 	}
-	watching, _ := s.visionLive.put(key, body, now)
+	watching, _ := s.visionLive.put(key, body, parseLivePlants(r), now)
 	writeJSON(w, http.StatusOK, map[string]any{"watching": watching})
 }
 

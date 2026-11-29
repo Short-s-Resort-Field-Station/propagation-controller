@@ -61,7 +61,9 @@ func mutationRole(method, path string) string {
 		return "" // any signed-in operator owns their own phone (handlers check)
 	case p == "/vision/captures", strings.HasPrefix(p, "/vision/live/"):
 		return "" // a camera box signs with its token; the handler checks it
-	case p == "/vision/capture-now", strings.HasPrefix(p, "/vision/alerts/"):
+	case p == "/vision/capture-now", strings.HasPrefix(p, "/vision/alerts/"),
+		strings.HasPrefix(p, "/vision/captures/") && strings.HasSuffix(p, "/plants"):
+		// Correcting the camera's plant boxes is a Grower's work too.
 		// Asking for a picture and acknowledging an alert are a Grower's work;
 		// cameras, layouts, tokens and thresholds default to the Steward.
 		return auth.RoleOperator

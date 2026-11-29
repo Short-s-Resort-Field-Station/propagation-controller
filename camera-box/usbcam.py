@@ -92,15 +92,18 @@ class UsbCamera(object):
                 return None
             return self.frame.copy()
 
-    def jpeg(self, width=None, quality=85, max_age=10.0):
+    def picture(self, width=None, max_age=10.0):
+        """The newest picture, shrunk to width if it is wider."""
         img = self.latest(max_age)
-        if img is None:
-            return None
-        if width and img.shape[1] > width:
+        if img is not None and width and img.shape[1] > width:
             h = int(img.shape[0] * width / float(img.shape[1]))
             img = cv2.resize(img, (int(width), h), interpolation=cv2.INTER_AREA)
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
-        return buf.tobytes() if ok else None
+        return img
+
+    def jpeg(self, width=None, quality=85, max_age=10.0):
+        img = self.picture(width, max_age)
+        return encode(img, quality) if img is not None else None
+
 
     # ---- capture loop --------------------------------------------------------
 
@@ -191,3 +194,8 @@ class UsbCamera(object):
                     self.frame, self.frame_at = done, now
             cap.release()
             time.sleep(2)
+
+
+def encode(img, quality=85):
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, int(quality)])
+    return buf.tobytes() if ok else None

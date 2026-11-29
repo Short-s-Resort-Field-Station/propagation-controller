@@ -202,6 +202,7 @@ type visionMeta struct {
 	GreenPct   *float64           `json:"green_pct"`
 	Trays      []visionTrayResult `json:"trays"` // same order as the layout
 	Software   string             `json:"software,omitempty"`
+	Plants     []visionPlant      `json:"plants,omitempty"` // one box per plant found
 }
 
 // batchRows turns per-pot results into one row per batch, using the layout
@@ -526,6 +527,10 @@ func (s *Server) handleVisionIngest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := validatePlants(meta.Plants); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if meta.GreenPct != nil && (*meta.GreenPct < 0 || *meta.GreenPct > 100 || math.IsNaN(*meta.GreenPct)) {
 		writeError(w, http.StatusBadRequest, "green_pct is out of range")
 		return
@@ -548,7 +553,11 @@ func (s *Server) handleVisionIngest(w http.ResponseWriter, r *http.Request) {
 
 	layout := parseLayout(cam.LayoutJSON)
 	obs := batchRows(layout, meta.Trays)
-	analysis, _ := json.Marshal(map[string]any{"trays": meta.Trays, "software": meta.Software})
+	plants := meta.Plants
+	if plants == nil {
+		plants = []visionPlant{}
+	}
+	analysis, _ := json.Marshal(map[string]any{"trays": meta.Trays, "software": meta.Software, "plants": plants})
 	capture := storage.VisionCapture{CameraKey: cam.CameraKey, CapturedAt: storage.VisionTime(at),
 		Width: meta.Width, Height: meta.Height, GreenPct: meta.GreenPct, AnalysisJSON: string(analysis)}
 	id, err := s.vision.InsertCapture(capture, obs, now)
@@ -754,6 +763,10 @@ type cameraStatus struct {
 	TraysMissing []string `json:"trays_missing"`
 	// LiveAt is when the newest live frame arrived; empty when none has.
 	LiveAt string `json:"live_at,omitempty"`
+	// Plants in the newest still (the correction if there is one) and how
+	// many stills people have corrected. Signed-in only.
+	Plants    *int `json:"plants,omitempty"`
+	Corrected int  `json:"corrected_stills,omitempty"`
 }
 
 func (s *Server) seenWithBatch(obs []storage.VisionObservation) []batchSeen {
@@ -838,6 +851,12 @@ func (s *Server) handleVisionStatus(w http.ResponseWriter, r *http.Request) {
 		if !insights {
 			st.Latest = withoutInsight(st.Latest)
 			st.Batches, st.TraysMissing = []batchSeen{}, []string{}
+		} else {
+			if st.Latest != nil {
+				n := s.plantsFor(st.Latest).count()
+				st.Plants = &n
+			}
+			st.Corrected = s.vision.LabelCount(c.CameraKey)
 		}
 		out = append(out, st)
 	}
@@ -936,7 +955,8 @@ func (s *Server) handleVisionCapture(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"capture": withoutInsight(c), "batches": []batchSeen{}, "analysis": json.RawMessage(`{}`)})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"capture": c, "batches": s.seenWithBatch(obs), "analysis": analysis})
+	writeJSON(w, http.StatusOK, map[string]any{"capture": c, "batches": s.seenWithBatch(obs), "analysis": analysis,
+		"plants": s.plantsFor(c)})
 }
 
 func (s *Server) handleVisionImage(w http.ResponseWriter, r *http.Request) {

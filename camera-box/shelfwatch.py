@@ -74,9 +74,13 @@ class Box:
         self.archive_dir = cfg.get("archive_dir", os.path.join(self.work, "archive"))
         self.archive_days = int(cfg.get("archive_days", 365))
         self.usb = {}
+        self.find = {}  # per-camera plant finder settings
         if cfg.get("usb"):
             import usbcam  # numpy + OpenCV; only needed for USB cameras
+            import plantfind
+            self.usbcam, self.plantfind = usbcam, plantfind
             for key, u in cfg["usb"].items():
+                self.find[key] = u.get("find", {})
                 self.usb[key] = usbcam.UsbCamera(key, u["device"], u.get("profile", "lowlight"), u.get("crop"),
                                                  u.get("width", 1280), u.get("height", 720), log=log)
                 self.sources.setdefault(key, "usb")
@@ -113,11 +117,11 @@ class Box:
         except urllib.error.HTTPError as e:
             raise RuntimeError("controller refused the upload: %s %s" % (e.code, e.read().decode()[:300]))
 
-    def put_live(self, key, jpeg):
-        req = urllib.request.Request(self.api + "/vision/live/" + key, data=jpeg, method="PUT", headers={
-            "Content-Type": "image/jpeg",
-            "Authorization": "Bearer " + self.token,
-        })
+    def put_live(self, key, jpeg, plants=None):
+        headers = {"Content-Type": "image/jpeg", "Authorization": "Bearer " + self.token}
+        if plants is not None:
+            headers["X-Plants"] = json.dumps(plants[:120], separators=(",", ":"))
+        req = urllib.request.Request(self.api + "/vision/live/" + key, data=jpeg, method="PUT", headers=headers)
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode()).get("watching", False)
 
@@ -131,10 +135,17 @@ class Box:
         complained = False
         while True:
             wait = self.live_idle
-            jpeg = cam.jpeg(width=self.live_width, quality=self.live_quality, max_age=5)
+            img = cam.picture(width=self.live_width, max_age=5)
+            jpeg = self.usbcam.encode(img, self.live_quality) if img is not None else None
             if jpeg:
+                plants = None
                 try:
-                    if self.put_live(key, jpeg):
+                    plants = self.plantfind.find_plants(img, self.find.get(key))
+                except Exception as e:
+                    if not complained:
+                        log("plant finder failed on", key, str(e))
+                try:
+                    if self.put_live(key, jpeg, plants):
                         wait = self.live_fast
                     complained = False
                 except urllib.error.HTTPError as e:
@@ -227,11 +238,18 @@ class Box:
         result = json.load(open(os.path.join(self.work, key + ".result.json")))
         meta = {"camera_key": key, "captured_at": stamp(taken), "width": result["width"], "height": result["height"],
                 "green_pct": result["green_pct"], "trays": result["trays"], "software": result.get("software", "")}
+        if self.sources[key] == "usb":
+            import cv2
+            still = cv2.imread(os.path.join(self.work, key + ".jpg"))
+            if still is not None:
+                meta["plants"] = self.plantfind.find_plants(still, self.find.get(key))[:300]
+                meta["software"] = (meta["software"] + " plantfind").strip()
         reply = self.post_capture(meta, os.path.join(self.work, key + ".upload.jpg"))
         self.last[key] = stamp(taken)
         json.dump(self.last, open(self.state_file, "w"))
         found = sum(1 for t in result["trays"] if t["found"])
-        log("posted", key, "capture", reply.get("id"), "trays found %d of %d" % (found, len(result["trays"])),
+        log("posted", key, "capture", reply.get("id"), "plants", len(meta.get("plants", [])),
+            "trays found %d of %d" % (found, len(result["trays"])),
             "batches", [(b["batch_code"], b["with_plant"], b["pots"]) for b in reply.get("batches", [])])
 
     def due(self, cfg, key, now):
