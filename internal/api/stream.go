@@ -63,6 +63,15 @@ func redactSystemEvent(payload any) any {
 		return payload
 	}
 	typ, _ := m["event_type"].(string)
+	if msg, ok := publicInsightEvents[typ]; ok {
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			out[k] = v
+		}
+		out["message"] = msg
+		out["details"] = nil
+		return out
+	}
 	msg, ok := publicAccountEvents[typ]
 	if !ok {
 		return payload

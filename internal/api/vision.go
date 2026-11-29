@@ -798,7 +798,23 @@ func publicAlerts(list []storage.VisionAlert, signedIn bool) []storage.VisionAle
 	return out
 }
 
+// Insights (2026-11-28): what the cameras measure (plant counts, green cover,
+// alerts, their history) is for signed-in people only. Pictures and live
+// views stay public. Austin: "Only someone logged in should be able to see
+// the AI insights."
+func signedIn(r *http.Request) bool { return currentUser(r) != nil }
+
+func withoutInsight(c *storage.VisionCapture) *storage.VisionCapture {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.GreenPct = nil
+	return &cp
+}
+
 func (s *Server) handleVisionStatus(w http.ResponseWriter, r *http.Request) {
+	insights := signedIn(r)
 	cams, err := s.vision.Cameras()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -817,6 +833,10 @@ func (s *Server) handleVisionStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			st.TraysMissing = traysMissing(st.Layout, latest.AnalysisJSON)
 		}
+		if !insights {
+			st.Latest = withoutInsight(st.Latest)
+			st.Batches, st.TraysMissing = []batchSeen{}, []string{}
+		}
 		out = append(out, st)
 	}
 	alerts, err := s.vision.OpenAlerts()
@@ -831,13 +851,26 @@ func (s *Server) handleVisionStatus(w http.ResponseWriter, r *http.Request) {
 		"settings":          s.visionSettings(),
 		"lights_on":         s.lightsOn(r.Context()),
 		"cameras":           out,
-		"alerts":            publicAlerts(alerts, currentUser(r) != nil),
+		"alerts":            insightAlerts(alerts, insights),
+		"insights":          insights,
 		"box_last_seen":     s.vision.LastSeen(),
 		"capture_requested": requested,
 	})
 }
 
+// insightAlerts: visitors get no camera alerts at all.
+func insightAlerts(list []storage.VisionAlert, insights bool) []storage.VisionAlert {
+	if !insights {
+		return []storage.VisionAlert{}
+	}
+	return publicAlerts(list, true)
+}
+
 func (s *Server) handleVisionAlerts(w http.ResponseWriter, r *http.Request) {
+	if !signedIn(r) {
+		writeError(w, http.StatusUnauthorized, "sign in to see the camera alerts")
+		return
+	}
 	list, err := s.vision.RecentAlerts(100)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -856,6 +889,11 @@ func (s *Server) handleVisionCaptures(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if !signedIn(r) {
+		for i := range list {
+			list[i].GreenPct = nil
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"captures": list})
 }
@@ -892,6 +930,10 @@ func (s *Server) handleVisionCapture(w http.ResponseWriter, r *http.Request) {
 	if !json.Valid(analysis) {
 		analysis = json.RawMessage(`{}`)
 	}
+	if !signedIn(r) {
+		writeJSON(w, http.StatusOK, map[string]any{"capture": withoutInsight(c), "batches": []batchSeen{}, "analysis": json.RawMessage(`{}`)})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"capture": c, "batches": s.seenWithBatch(obs), "analysis": analysis})
 }
 
@@ -920,6 +962,10 @@ func (s *Server) handleVisionImage(w http.ResponseWriter, r *http.Request) {
 // handleVisionBatchSeries is a batch's camera history from one camera, oldest
 // first, for the small trend line on the Cameras tab.
 func (s *Server) handleVisionBatchSeries(w http.ResponseWriter, r *http.Request) {
+	if !signedIn(r) {
+		writeError(w, http.StatusUnauthorized, "sign in to see the camera history")
+		return
+	}
 	q := r.URL.Query()
 	list, err := s.vision.BatchHistory(q.Get("camera"), q.Get("batch"), 400)
 	if err != nil {

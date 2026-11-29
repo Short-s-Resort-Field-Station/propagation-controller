@@ -73,7 +73,7 @@ function LiveView({ cam, store, onBig }) {
 
 // ---- one camera: picture, earlier pictures, per-batch rows --------------------
 
-function CameraPanel({ cam, store, canLog, shelfName, onLogged }) {
+function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
   const [list, setList] = React.useState(null);   // earlier captures, newest first
   const [at, setAt] = React.useState(0);          // index into list; 0 = newest
   const [shown, setShown] = React.useState(null); // { capture, batches } for an earlier picture
@@ -152,7 +152,7 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged }) {
             </div>
           );
         })}
-        {capture && batches.length === 0 && <div className="ctrl-note">No tray layout is set for this camera yet, so nothing is counted.</div>}
+        {insights && capture && batches.length === 0 && <div className="ctrl-note">No tray layout is set for this camera yet, so nothing is counted.</div>}
         {note && <div className="ctrl-note">{note}</div>}
       </div>
       {big && (
@@ -375,7 +375,7 @@ function CamerasTab({ store, role }) {
         <div className="ttl">Cameras</div>
         <div className="sub">A picture of each shelf · what the camera counts · what it flags</div>
       </div>
-      {!role && <div className="ro-note">Read-only. Sign in as a Grower to ask for a picture or acknowledge an alert.</div>}
+      {!role && <div className="ro-note">Pictures and live views only. Sign in to see what the cameras count and flag.</div>}
       {err && <div className="ro-note">{err}</div>}
       {off && <div className="ro-note">The cameras are switched off in the camera settings. No pictures are being taken.</div>}
       {canWork && cams.length > 0 && (
@@ -402,7 +402,7 @@ function CamerasTab({ store, role }) {
       )}
 
       {st && cams.length === 0 && <div className="panel"><div className="pb"><div className="ctrl-note">{canManage ? 'No cameras yet. Add one below, then add the camera box.' : 'No cameras are set up yet.'}</div></div></div>}
-      {cams.map((c) => <CameraPanel key={c.camera_key} cam={c} store={store} canLog={canWork} shelfName={shelfName} onLogged={reload}/>)}
+      {cams.map((c) => <CameraPanel key={c.camera_key} cam={c} store={store} canLog={canWork} shelfName={shelfName} onLogged={reload} insights={!!(st && st.insights)}/>)}
 
       {canManage && st && (
         <>

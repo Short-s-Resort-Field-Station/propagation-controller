@@ -152,9 +152,9 @@ func TestVisionCaptureFlow(t *testing.T) {
 	var made struct{ ID int64 }
 	_ = json.Unmarshal(w.Body.Bytes(), &made)
 
-	// The public status shows the picture and one row per batch, with the
+	// The signed-in status shows the picture and one row per batch, with the
 	// species and recorded count beside what the camera saw.
-	w = doJSON(h, "GET", "/vision", visitor, "")
+	w = doJSON(h, "GET", "/vision", rack, "")
 	var st struct {
 		Cameras []struct {
 			CameraKey string `json:"camera_key"`
@@ -190,7 +190,7 @@ func TestVisionCaptureFlow(t *testing.T) {
 // newBatchLookup reads M-07's recorded count through the status endpoint.
 func newBatchLookup(t *testing.T, h http.Handler) (int, error) {
 	t.Helper()
-	w := doJSON(h, "GET", "/vision", visitor, "")
+	w := doJSON(h, "GET", "/vision", rack, "")
 	var st struct {
 		Cameras []struct {
 			Batches []batchSeen `json:"batches"`
@@ -324,21 +324,21 @@ func TestVisionAlertsOpenAndClear(t *testing.T) {
 	shot(15, 16, 40)
 	shot(30, 16, 40)
 	shot(45, 12, 40) // one low picture: no alert yet
-	if a := openKinds(t, h, visitor); len(a) != 0 {
+	if a := openKinds(t, h, rack); len(a) != 0 {
 		t.Fatalf("one low picture raised %v", a)
 	}
 	shot(60, 12, 40) // a second agrees: M-07 is down four, over the default of two
-	a := openKinds(t, h, visitor)
+	a := openKinds(t, h, rack)
 	if _, ok := a["plants_lost:M-07"]; !ok || len(a) != 1 {
 		t.Fatalf("want one plants_lost alert for M-07, got %v", a)
 	}
 	// A day later the green cover has halved on both batches.
 	shot(25*60, 12, 18)
-	a = openKinds(t, h, visitor)
+	a = openKinds(t, h, rack)
 	if _, ok := a["green_drop:M-08"]; !ok {
 		t.Fatalf("want a green_drop alert for M-08, got %v", a)
 	}
-	// Acknowledging records who saw it, and a visitor is not told who.
+	// Acknowledging records who saw it; a visitor sees no camera alerts.
 	id := a["plants_lost:M-07"].ID
 	if w := doJSON(h, "POST", fmt.Sprintf("/vision/alerts/%d/ack", id), rack, `{}`); w.Code != 200 {
 		t.Fatalf("ack: %d %s", w.Code, w.Body.String())
@@ -346,13 +346,13 @@ func TestVisionAlertsOpenAndClear(t *testing.T) {
 	if got := openKinds(t, h, rack)["plants_lost:M-07"]; got.AckedAt == "" || got.AckedBy != "Rack Console" {
 		t.Fatalf("signed-in view should show the acknowledgement, got %+v", got)
 	}
-	if got := openKinds(t, h, visitor)["plants_lost:M-07"]; got.AckedAt == "" || got.AckedBy != "" {
-		t.Fatalf("a visitor must not see who acknowledged, got %+v", got)
+	if got := openKinds(t, h, visitor); len(got) != 0 {
+		t.Fatalf("a visitor must not see camera alerts at all, got %+v", got)
 	}
 	// The count and the green come back: both alerts close by themselves.
 	shot(25*60+15, 16, 40)
 	shot(25*60+30, 16, 40)
-	if a := openKinds(t, h, visitor); len(a) != 0 {
+	if a := openKinds(t, h, rack); len(a) != 0 {
 		t.Fatalf("alerts should have cleared, got %v", a)
 	}
 }
@@ -371,18 +371,18 @@ func TestVisionSilentCamera(t *testing.T) {
 		t.Fatalf("a 1-minute interval should be refused, got %d", w.Code)
 	}
 	s.visionWatchTick(context.Background(), time.Now().Add(30*time.Minute))
-	if a := openKinds(t, h, visitor); len(a) != 0 {
+	if a := openKinds(t, h, rack); len(a) != 0 {
 		t.Fatalf("30 minutes of silence raised %v", a)
 	}
 	later := time.Now().Add(2 * time.Hour)
 	s.visionWatchTick(context.Background(), later)
-	if _, ok := openKinds(t, h, visitor)["camera_silent:"]; !ok {
+	if _, ok := openKinds(t, h, rack)["camera_silent:"]; !ok {
 		t.Fatalf("two hours of silence should raise camera_silent")
 	}
 	if w := upload(h, token, visitor, time.Now(), [2]int{16, 16}, 20, nil); w.Code != 201 {
 		t.Fatalf("upload: %d", w.Code)
 	}
-	if a := openKinds(t, h, visitor); len(a) != 0 {
+	if a := openKinds(t, h, rack); len(a) != 0 {
 		t.Fatalf("a new picture should clear camera_silent, got %v", a)
 	}
 }

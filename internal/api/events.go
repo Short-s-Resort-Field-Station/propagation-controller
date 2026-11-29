@@ -50,8 +50,22 @@ var publicAccountEvents = map[string]string{
 	"user_deleted":        "an operator account was deleted",
 }
 
+// What the shelf cameras find (counts, losses, green cover) is for signed-in
+// people only (Austin, 2026-11-28: "Only someone logged in should be able to
+// see the AI insights"). Visitors see that a camera flagged something, not
+// what. The actor ("camera") is not a person, so it stays.
+var publicInsightEvents = map[string]string{
+	"vision_alert":         "a shelf camera flagged something; sign in to see it",
+	"vision_alert_cleared": "a shelf camera alert cleared",
+}
+
 func redactAccountEvents(events []storage.Event) {
 	for i := range events {
+		if msg, ok := publicInsightEvents[events[i].EventType]; ok {
+			events[i].Message = msg
+			events[i].DetailsJSON = nil
+			continue
+		}
 		msg, ok := publicAccountEvents[events[i].EventType]
 		if !ok {
 			continue

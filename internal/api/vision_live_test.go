@@ -81,3 +81,41 @@ func TestVisionLiveFrames(t *testing.T) {
 		t.Errorf("status live_at missing: %s", w.Body.String())
 	}
 }
+
+// TestVisionInsightsNeedSignIn: pictures stay public; what the cameras
+// measure (counts, green cover, alerts, history) is for signed-in people.
+func TestVisionInsightsNeedSignIn(t *testing.T) {
+	_, h := newVisionServer(t)
+	token := setupCamera(t, h)
+	w := upload(h, token, visitor, time.Now(), [2]int{14, 16}, 22.5, tinyJPEG)
+	var made struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &made)
+
+	var st struct {
+		Insights bool `json:"insights"`
+		Cameras  []struct {
+			Latest *struct {
+				GreenPct *float64 `json:"green_pct"`
+				HasImage bool     `json:"has_image"`
+			} `json:"latest"`
+			Batches []batchSeen `json:"batches"`
+		} `json:"cameras"`
+	}
+	_ = json.Unmarshal(doJSON(h, "GET", "/vision", visitor, "").Body.Bytes(), &st)
+	if st.Insights || len(st.Cameras) != 1 || st.Cameras[0].Latest == nil || !st.Cameras[0].Latest.HasImage ||
+		st.Cameras[0].Latest.GreenPct != nil || len(st.Cameras[0].Batches) != 0 {
+		t.Fatalf("visitor status leaks insights or hides the picture: %+v", st)
+	}
+	if w := doJSON(h, "GET", "/vision/captures/"+itoa(made.ID)+"/image", visitor, ""); w.Code != 200 {
+		t.Fatalf("visitor picture: want 200, got %d", w.Code)
+	}
+	if w := doJSON(h, "GET", "/vision/alerts", visitor, ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("visitor alerts: want 401, got %d", w.Code)
+	}
+	_ = json.Unmarshal(doJSON(h, "GET", "/vision", rack, "").Body.Bytes(), &st)
+	if !st.Insights || len(st.Cameras[0].Batches) != 2 {
+		t.Fatalf("signed-in status is missing insights: %+v", st)
+	}
+}
+
+func itoa(n int64) string { b, _ := json.Marshal(n); return string(b) }
