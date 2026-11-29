@@ -32,6 +32,12 @@ type visionPlant struct {
 	H     float64  `json:"h"`
 	Kind  string   `json:"kind,omitempty"`  // "green" | "pink" (leaf colour the finder saw)
 	Score *float64 `json:"score,omitempty"` // the finder's confidence, 0-1; absent on boxes people drew
+	// Shape the finder measured: long side over short side of the leaves'
+	// tightest rotated rectangle, and the share of the box that is leaf.
+	Elong *float64 `json:"elong,omitempty"`
+	Fill  *float64 `json:"fill,omitempty"`
+	// Species a person gave this plant on the Cameras tab (a training label).
+	Species string `json:"species,omitempty"`
 }
 
 func validatePlants(list []visionPlant) error {
@@ -49,6 +55,13 @@ func validatePlants(list []visionPlant) error {
 		}
 		if p.Score != nil && (bad(*p.Score) || *p.Score < 0 || *p.Score > 1) {
 			return fmt.Errorf("plant %d: score must be between 0 and 1", i+1)
+		}
+		if (p.Elong != nil && (bad(*p.Elong) || *p.Elong < 1 || *p.Elong > 100)) ||
+			(p.Fill != nil && (bad(*p.Fill) || *p.Fill < 0 || *p.Fill > 1)) {
+			return fmt.Errorf("plant %d: shape is out of range", i+1)
+		}
+		if len(p.Species) > 60 {
+			return fmt.Errorf("plant %d: species name is too long", i+1)
 		}
 	}
 	return nil
@@ -69,6 +82,11 @@ func foundPlants(analysisJSON string) []visionPlant {
 type plantsView struct {
 	Found     []visionPlant  `json:"found"`
 	Corrected *correctedView `json:"corrected"`
+	// Names line up with the plants shown: the correction if there is one,
+	// else what was found. Tally counts plants per species ("" = unsure).
+	Names      []plantName    `json:"names"`
+	Tally      map[string]int `json:"tally"`
+	Candidates []shelfSpecies `json:"candidates"`
 }
 
 type correctedView struct {
@@ -88,6 +106,17 @@ func (s *Server) plantsFor(c *storage.VisionCapture) plantsView {
 			v.Corrected = &correctedView{Plants: list, LabeledBy: l.LabeledBy, LabeledAt: l.LabeledAt}
 		}
 	}
+	zone := ""
+	if cam, err := s.vision.Camera(c.CameraKey); err == nil && cam != nil {
+		zone = cam.ZoneKey
+	}
+	v.Candidates = s.candidatesFor(zone)
+	shown := v.Found
+	if v.Corrected != nil {
+		shown = v.Corrected.Plants
+	}
+	v.Names = namePlants(v.Candidates, shown)
+	v.Tally = tally(v.Names)
 	return v
 }
 
@@ -159,13 +188,21 @@ func (s *Server) handleVisionLivePlants(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusUnauthorized, "sign in to see what the camera finds")
 		return
 	}
-	plants, at := s.visionLive.plants(chi.URLParam(r, "key"))
+	key := chi.URLParam(r, "key")
+	plants, at := s.visionLive.plants(key)
 	if at.IsZero() || time.Since(at) > liveStaleAfter {
 		writeError(w, http.StatusNotFound, "this camera is not sending a live view right now")
 		return
 	}
+	zone := ""
+	if cam, err := s.vision.Camera(key); err == nil && cam != nil {
+		zone = cam.ZoneKey
+	}
+	cands := s.candidatesFor(zone)
+	names := namePlants(cands, plants)
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{"at": at.UTC().Format(time.RFC3339Nano), "plants": plants})
+	writeJSON(w, http.StatusOK, map[string]any{"at": at.UTC().Format(time.RFC3339Nano), "plants": plants,
+		"names": names, "tally": tally(names), "candidates": cands})
 }
 
 // parseLivePlants reads the optional X-Plants header on a live frame. A bad

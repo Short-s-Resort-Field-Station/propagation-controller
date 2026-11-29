@@ -52,6 +52,7 @@ GET /api/v1/vision/devices
 GET /api/v1/vision/live/{key}
 GET /api/v1/vision/live/{key}/plants
 GET /api/v1/vision/series
+GET /api/v1/vision/water
 PATCH /api/v1/batches/{id}
 PATCH /api/v1/irrigation/zones/{zone_key}
 PATCH /api/v1/sensors/{key}/config
@@ -89,6 +90,7 @@ POST /api/v1/vision/alerts/{id}/ack
 POST /api/v1/vision/capture-now
 POST /api/v1/vision/captures
 POST /api/v1/vision/devices
+POST /api/v1/vision/measures
 PUT /api/v1/fans/schedule
 PUT /api/v1/irrigation/zones/{zone_key}/moisture-control
 PUT /api/v1/lighting/schedule

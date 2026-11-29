@@ -19,10 +19,14 @@ export default defineConfig({
       },
     },
   },
+  // Dev proxy. Default: a local daemon on :8090. PROPAGATE_API points it
+  // elsewhere, e.g. the real unit through its public address:
+  //   PROPAGATE_API=https://shortsfieldstation.org npm run dev
+  // Careful: signed in that way, every button acts on the real rack.
   server: {
     proxy: {
-      '/propagate/api': 'http://localhost:8090',
-      '/api': 'http://localhost:8090',
+      '/propagate/api': { target: process.env.PROPAGATE_API || 'http://localhost:8090', changeOrigin: true, secure: true },
+      '/api': { target: process.env.PROPAGATE_API || 'http://localhost:8090', changeOrigin: true, secure: true },
     },
   },
   test: {

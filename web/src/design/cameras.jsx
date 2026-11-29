@@ -46,7 +46,18 @@ function Field({ k, children, wide }) {
 
 const MIN_BOX = 0.015; // a drawn box smaller than this share of the picture is a stray tap
 
-function PlantLayer({ plants, editing, onToggle, onDraw }) {
+// Species on a shelf get fixed colours (first, second); unsure is white.
+const shortName = (n) => {
+  const w = String(n || '').trim().split(/\s+/).filter(Boolean);
+  if (!w.length) return '?';
+  return w.length > 1 ? w.map((x) => x[0]).join('').toUpperCase() : w[0].slice(0, 2).toUpperCase();
+};
+const speciesClass = (name, cands) => {
+  const i = (cands || []).findIndex((c) => c.name === name);
+  return i === 0 ? 'sp0' : i === 1 ? 'sp1' : 'unsure';
+};
+
+function PlantLayer({ plants, labels, editing, onToggle, onDraw }) {
   const svg = React.useRef(null);
   const [drag, setDrag] = React.useState(null); // {x0,y0,x1,y1} while drawing
   const at = (e) => {
@@ -71,12 +82,124 @@ function PlantLayer({ plants, editing, onToggle, onDraw }) {
       onPointerDown={down} onPointerMove={move} onPointerUp={up} onPointerCancel={() => setDrag(null)}>
       {plants.map((p, i) => (
         <rect key={i} x={p.x} y={p.y} width={p.w} height={p.h} vectorEffect="non-scaling-stroke"
-          className={'cm-box ' + (p.state === 'rejected' ? 'rejected' : p.state === 'added' ? 'added' : p.kind === 'pink' ? 'pink' : 'green')}
+          className={'cm-box ' + ((labels && labels[i] && labels[i].cls) || (p.kind === 'pink' ? 'pink' : 'green'))}
           onPointerDown={editing ? (e) => { e.stopPropagation(); onToggle(i); } : undefined}/>
       ))}
       {drag && <rect x={Math.min(drag.x0, drag.x1)} y={Math.min(drag.y0, drag.y1)} width={Math.abs(drag.x1 - drag.x0)}
         height={Math.abs(drag.y1 - drag.y0)} className="cm-box added" vectorEffect="non-scaling-stroke"/>}
     </svg>
+  );
+}
+
+// Labels sit in HTML over the picture (SVG text would stretch with it).
+function PlantLabels({ plants, labels }) {
+  return (
+    <div className="cm-labels" aria-hidden="true">
+      {plants.map((p, i) => labels && labels[i] ? (
+        <span key={i} className={'cm-tag ' + labels[i].cls} style={{ left: (p.x * 100) + '%', top: (p.y * 100) + '%' }} title={labels[i].title}>{labels[i].text}</span>
+      ) : null)}
+    </div>
+  );
+}
+
+// labelsFor: what each box says and its colour, from the controller's names
+// (not editing) or the working list (editing).
+function labelsFor(list, names, cands, editing) {
+  return list.map((p, i) => {
+    if (editing) {
+      if (p.state === 'rejected') return { text: '✕', cls: 'rejected', title: 'not a plant' };
+      const name = p.species || p.autoName || '';
+      return { text: name ? shortName(name) + (p.species ? '' : '?') : '?', cls: speciesClass(name, cands) + (p.species ? ' named' : ''), title: name || 'unsure' };
+    }
+    const n = names && names[i];
+    if (!n) return null;
+    return { text: n.species ? shortName(n.species) : '?', cls: speciesClass(n.species, cands) + (n.why === 'named by a person' ? ' named' : ''),
+      title: (n.species || 'unsure') + ' · ' + n.why };
+  });
+}
+
+// The key under a picture: which colour and letters mean which species.
+function SpeciesKey({ cands, tally, total }) {
+  if (!cands || !cands.length) return <div className="ctrl-note">No species are recorded for this shelf, so the camera cannot name its plants. Assign them on Shelf Management.</div>;
+  return (
+    <div className="cm-key">
+      {cands.map((c, i) => (
+        <span key={c.name} className={'cm-keyitem sp' + i}><i></i>{shortName(c.name)} · {c.name}{tally ? ' · ' + (tally[c.name] || 0) : ''}</span>
+      ))}
+      <span className="cm-keyitem unsure"><i></i>? · unsure{tally ? ' · ' + (tally[''] || 0) : ''}</span>
+      {typeof total === 'number' ? <span className="cm-keyitem total">{total} {total === 1 ? 'plant' : 'plants'}</span> : null}
+    </div>
+  );
+}
+
+// ---- water response --------------------------------------------------------------
+
+const hm = (iso) => { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+
+// WaterChart: leaf cover (the camera's measure of the plants) and soil
+// moisture over the last two days, with waterings as bands. From above a
+// wilting plant's leaf cover shrinks and recovers after a soak.
+function WaterChart({ data }) {
+  const W = 640, H = 150, L = 34, R = 34, T = 8, B = 20;
+  const now = Date.now(), from = now - data.hours * 3600e3;
+  const x = (t) => L + (W - L - R) * ((new Date(t).getTime() - from) / (now - from));
+  const ms = data.measures || [], mo = data.moisture || [];
+  const leafMax = Math.max(1, ...ms.map((m) => m.leaf_pct)) * 1.15;
+  const yl = (v) => T + (H - T - B) * (1 - v / leafMax);
+  const ym = (v) => T + (H - T - B) * (1 - v / 100);
+  const path = (pts) => pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  const ticks = [];
+  for (let h = Math.ceil(data.hours / 12) * 12; h >= 0; h -= 12) ticks.push(now - h * 3600e3);
+  return (
+    <svg className="cm-water" viewBox={`0 0 ${W} ${H}`} role="img" aria-label="Leaf cover and soil moisture over time, with waterings">
+      {(data.waterings || []).map((w, i) => {
+        const x0 = Math.max(L, x(w.started_at)), x1 = Math.min(W - R, x(w.ended_at || new Date().toISOString()));
+        return <rect key={i} className="wband" x={x0} y={T} width={Math.max(2, x1 - x0)} height={H - T - B}/>;
+      })}
+      <line className="axis" x1={L} y1={H - B} x2={W - R} y2={H - B}/>
+      {ticks.map((t) => <text key={t} className="tick" x={x(t)} y={H - 6} textAnchor="middle">{pad(new Date(t).getHours())}:00</text>)}
+      <text className="tick leaf" x={4} y={T + 8}>{leafMax.toFixed(0)}%</text>
+      <text className="tick moist" x={W - 4} y={T + 8} textAnchor="end">100%</text>
+      {mo.length > 1 && <path className="moist" d={path(mo.map((p) => [x(p.at), ym(p.avg)]))}/>}
+      {ms.length > 1 && <path className="leaf" d={path(ms.map((m) => [x(m.at), yl(m.leaf_pct)]))}/>}
+      {ms.length === 1 && <circle className="leafdot" cx={x(ms[0].at)} cy={yl(ms[0].leaf_pct)} r="3"/>}
+    </svg>
+  );
+}
+
+function WaterPanel({ cam, store }) {
+  const [data, setData] = React.useState(null);
+  const [err, setErr] = React.useState('');
+  React.useEffect(() => {
+    let live = true;
+    const load = () => store.water(cam.camera_key, 48).then((r) => { if (live) { setData(r); setErr(''); } })
+      .catch((e) => { if (live) setErr((e && e.message) || 'Could not read the water record.'); });
+    load();
+    const t = setInterval(load, 120000);
+    return () => { live = false; clearInterval(t); };
+  }, [cam.camera_key, store]);
+  if (err) return <div className="ctrl-note">{err}</div>;
+  if (!data) return null;
+  const resps = (data.responses || []).slice(-3).reverse();
+  const last = (data.measures || [])[data.measures.length - 1];
+  const moist = (data.moisture || [])[data.moisture.length - 1];
+  return (
+    <div className="cm-waterbox">
+      <div className="cm-waterhd"><span className="fx-k">Water response · last 48 h</span>
+        <span className="cm-legend"><i className="leaf"></i>leaf cover{last ? ' ' + last.leaf_pct.toFixed(1) + '%' : ''} <i className="moist"></i>soil moisture{moist ? ' ' + moist.avg.toFixed(0) + '%' : ''} <i className="wband"></i>watering</span></div>
+      <WaterChart data={data}/>
+      {(data.measures || []).length === 0 && <div className="ctrl-note">No leaf measurements yet. The camera measures every 10 minutes while the lights are on.</div>}
+      {resps.map((r) => (
+        <div key={r.started_at} className="cm-resp">
+          <b>{hm(r.started_at)}</b> · {r.minutes} min soak
+          {r.moisture_before != null && r.moisture_after != null ? <> · moisture {r.moisture_before.toFixed(0)}→{r.moisture_after.toFixed(0)}%</> : null}
+          {r.leaf_change_pct != null
+            ? <> · leaf cover {r.leaf_before.toFixed(1)}→{r.leaf_after.toFixed(1)}% (<span className={r.leaf_change_pct >= 0 ? 'up' : 'down'}>{r.leaf_change_pct >= 0 ? '+' : ''}{r.leaf_change_pct.toFixed(1)}%</span>)</>
+            : <> · leaf cover: not enough measurements around it</>}
+        </div>
+      ))}
+      {data.waterings && data.waterings.length === 0 && <div className="ctrl-note">No waterings on this shelf in the last 48 hours.</div>}
+    </div>
   );
 }
 
@@ -105,6 +228,7 @@ const isLive = (cam) => !!cam.live_at && Date.now() - new Date(cam.live_at).getT
 function LiveView({ cam, store, onBig, showPlants }) {
   const [src, setSrc] = React.useState('');
   const [plants, setPlants] = React.useState([]);
+  const [lv, setLv] = React.useState(null); // { names, tally, candidates }
   const [at, setAt] = React.useState(0);
   const [lost, setLost] = React.useState(false);
   React.useEffect(() => {
@@ -118,7 +242,7 @@ function LiveView({ cam, store, onBig, showPlants }) {
         if (stop) return;
         setSrc(url); setAt(Date.now()); setLost(false);
         if (showPlants && store.livePlants) {
-          store.livePlants(cam.camera_key).then((r) => { if (!stop) setPlants(r.plants || []); }).catch(() => {});
+          store.livePlants(cam.camera_key).then((r) => { if (!stop) { setPlants(r.plants || []); setLv(r); } }).catch(() => {});
         }
         next(1000);
       };
@@ -133,12 +257,14 @@ function LiveView({ cam, store, onBig, showPlants }) {
       {src
         ? <div className="cm-frame">
             <img className="cm-img" src={src} alt={'Live view of ' + cam.name} onClick={() => onBig(src)}/>
-            {showPlants && <PlantLayer plants={plants} editing={false}/>}
+            {showPlants && <PlantLayer plants={plants} labels={lv ? labelsFor(plants, lv.names, lv.candidates, false) : null} editing={false}/>}
+            {showPlants && lv && <PlantLabels plants={plants} labels={labelsFor(plants, lv.names, lv.candidates, false)}/>}
           </div>
         : <div className="cm-noimg">{lost ? 'The camera is not sending a live view right now.' : 'Connecting to the camera…'}</div>}
       <div className="cm-livebar"><span className={'cm-dot' + (src && !lost ? ' on' : '')}></span>
         {src && !lost ? 'Live · ' + new Date(at).toLocaleTimeString() : lost && src ? 'Live view paused · last frame ' + new Date(at).toLocaleTimeString() : 'Live'}
         {showPlants && src ? <span className="cm-count">{plants.length} {plants.length === 1 ? 'plant' : 'plants'} found</span> : null}</div>
+      {showPlants && lv && src && <SpeciesKey cands={lv.candidates} tally={lv.tally} total={plants.length}/>}
     </div>
   );
 }
@@ -176,14 +302,33 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
   const capture = shown ? shown.capture : cam.latest;
   const [pv, setPv] = useCapturePlants(store, insights && view === 'stills' && capture ? capture.id : 0);
   React.useEffect(() => { setEdit(null); }, [capture && capture.id, view]);
-  const current = pv ? (pv.corrected ? pv.corrected.plants.map((x) => ({ ...x, state: 'kept' })) : pv.found.map((x) => ({ ...x, state: 'kept' }))) : [];
+  const cands = (pv && pv.candidates) || [];
+  const current = pv ? (pv.corrected ? pv.corrected.plants : pv.found).map((x, i) => ({
+    ...x, state: 'kept', autoName: pv.names && pv.names[i] && pv.names[i].why !== 'named by a person' ? pv.names[i].species : '',
+  })) : [];
   const startEdit = () => { setNote(''); setEdit(current); };
-  const toggle = (i) => setEdit((list) => list[i].state === 'added' ? list.filter((_, j) => j !== i)
-    : list.map((x, j) => j === i ? { ...x, state: x.state === 'rejected' ? 'kept' : 'rejected' } : x));
-  const draw = (b) => setEdit((list) => list.concat([{ ...b, state: 'added' }]));
+  // Tapping a box steps through: the camera's guess → first species →
+  // second species → not a plant → back to the guess. A drawn box is removed
+  // instead of rejected.
+  const toggle = (i) => setEdit((list) => {
+    const p = list[i];
+    const order = [''].concat(cands.map((c) => c.name));
+    if (p.state === 'rejected') return list.map((x, j) => j === i ? { ...x, state: 'kept', species: '' } : x);
+    const next = order.indexOf(p.species || '') + 1;
+    if (next >= order.length) return p.state === 'added' ? list.filter((_, j) => j !== i) : list.map((x, j) => j === i ? { ...x, state: 'rejected', species: '' } : x);
+    return list.map((x, j) => j === i ? { ...x, species: order[next] } : x);
+  });
+  const draw = (b) => setEdit((list) => list.concat([{ ...b, state: 'added', species: cands.length === 1 ? cands[0].name : '' }]));
   const save = () => {
     setSaving(true);
-    const plants = edit.filter((x) => x.state !== 'rejected').map(({ x, y, w, h, kind }) => (kind ? { x, y, w, h, kind } : { x, y, w, h }));
+    const plants = edit.filter((x) => x.state !== 'rejected').map(({ x, y, w, h, kind, elong, fill, species }) => {
+      const out = { x, y, w, h };
+      if (kind) out.kind = kind;
+      if (elong) out.elong = elong;
+      if (fill) out.fill = fill;
+      if (species) out.species = species;
+      return out;
+    });
     store.savePlants(capture.id, plants).then((r) => { setPv(r); setEdit(null); setNote('Saved. ' + plants.length + (plants.length === 1 ? ' plant' : ' plants') + ' in this picture.'); onLogged(); })
       .catch((e) => setNote((e && e.message) || 'Could not save the correction.')).finally(() => setSaving(false));
   };
@@ -222,7 +367,9 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
             ? <div className="cm-frame">
                 <img className="cm-img" src={store.imageUrl(capture.id)} alt={'Picture of ' + cam.name + ' taken ' + dayAndClock(capture.captured_at)}
                   onClick={edit ? undefined : () => setBig(store.imageUrl(capture.id))}/>
-                {insights && (showPlants || edit) && pv && <PlantLayer plants={edit || current} editing={!!edit} onToggle={toggle} onDraw={draw}/>}
+                {insights && (showPlants || edit) && pv && <PlantLayer plants={edit || current}
+                  labels={labelsFor(edit || current, pv.names, cands, !!edit)} editing={!!edit} onToggle={toggle} onDraw={draw}/>}
+                {insights && (showPlants || edit) && pv && <PlantLabels plants={edit || current} labels={labelsFor(edit || current, pv.names, cands, !!edit)}/>}
               </div>
             : <div className="cm-noimg">{capture ? 'The picture for this time is no longer kept. The numbers are.' : 'Waiting for the first picture from the camera box.'}</div>}
         {insights && (
@@ -241,10 +388,11 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
             )}
           </div>
         )}
+        {insights && view === 'stills' && pv && (showPlants || edit) && <SpeciesKey cands={cands} tally={edit ? null : pv.tally} total={edit ? undefined : (pv.corrected ? pv.corrected.plants.length : pv.found.length)}/>}
         {edit && (
           <div className="cm-editbar">
-            <div className="ctrl-note">Tap a box to reject it; tap again to keep it. Drag on the picture to draw a plant the camera missed.
-              {' '}{edit.filter((x) => x.state !== 'rejected').length} kept · {edit.filter((x) => x.state === 'rejected').length} rejected · {edit.filter((x) => x.state === 'added').length} drawn</div>
+            <div className="ctrl-note">Tap a box to name it: {cands.length ? cands.map((c) => shortName(c.name) + ' ' + c.name).join(', then ') + ', then' : ''} not a plant, then back to the camera's guess. Drag on the picture to draw a plant the camera missed.
+              {' '}{edit.filter((x) => x.state !== 'rejected').length} kept · {edit.filter((x) => x.species).length} named · {edit.filter((x) => x.state === 'rejected').length} rejected · {edit.filter((x) => x.state === 'added').length} drawn</div>
             <div className="cm-acts">
               <button className="fx-btn primary" disabled={saving} onClick={save}>Save</button>
               <button className="fx-btn" disabled={saving} onClick={() => setEdit(null)}>Cancel</button>
@@ -261,6 +409,7 @@ function CameraPanel({ cam, store, canLog, shelfName, onLogged, insights }) {
             <span className="cm-when">{at === 0 ? 'Newest' : list && list[at] ? dayAndClock(list[at].captured_at) : ''}</span>
           </div>
         )}
+        {insights && store.water && <WaterPanel cam={cam} store={store}/>}
         {!shown && (cam.trays_missing || []).length > 0 && capture && (
           <div className="ro-note">The camera could not find {cam.trays_missing.join(', ')} in the newest picture, so {cam.trays_missing.length === 1 ? 'it was' : 'they were'} not counted.</div>
         )}

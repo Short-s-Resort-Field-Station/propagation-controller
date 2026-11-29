@@ -59,7 +59,7 @@ func mutationRole(method, path string) string {
 		return "" // login/logout/setup manage themselves
 	case strings.HasPrefix(p, "/push/"):
 		return "" // any signed-in operator owns their own phone (handlers check)
-	case p == "/vision/captures", strings.HasPrefix(p, "/vision/live/"):
+	case p == "/vision/captures", p == "/vision/measures", strings.HasPrefix(p, "/vision/live/"):
 		return "" // a camera box signs with its token; the handler checks it
 	case p == "/vision/capture-now", strings.HasPrefix(p, "/vision/alerts/"),
 		strings.HasPrefix(p, "/vision/captures/") && strings.HasSuffix(p, "/plants"):

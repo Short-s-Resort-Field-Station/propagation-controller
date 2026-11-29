@@ -109,6 +109,7 @@ export const api = {
   }),
   visionDeleteCamera: (key) => reqEmpty(`/vision/cameras/${encodeURIComponent(key)}`, { method: 'DELETE' }),
   visionLivePlants: (key) => req(`/vision/live/${encodeURIComponent(key)}/plants`),
+  visionWater: (key, hours = 48) => req(`/vision/water?camera=${encodeURIComponent(key)}&hours=${hours}`),
   visionPutPlants: (id, plants) => req(`/vision/captures/${id}/plants`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ plants }),
   }),

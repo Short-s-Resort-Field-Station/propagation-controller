@@ -428,3 +428,44 @@ func (r *VisionRepo) LastSeen() string {
 	_ = r.db.QueryRow(`SELECT MAX(last_seen_at) FROM vision_devices`).Scan(&s)
 	return s.String
 }
+
+// ---- measurements between stills ------------------------------------------------
+
+type VisionMeasure struct {
+	CameraKey string  `json:"camera_key"`
+	At        string  `json:"at"`
+	Plants    int     `json:"plants"`
+	LeafPct   float64 `json:"leaf_pct"`
+	GreenPct  float64 `json:"green_pct"`
+	PinkPct   float64 `json:"pink_pct"`
+}
+
+func (r *VisionRepo) InsertMeasure(m VisionMeasure) error {
+	_, err := r.db.Exec(`INSERT INTO vision_measures (camera_key, at, plants, leaf_pct, green_pct, pink_pct)
+		VALUES (?, ?, ?, ?, ?, ?)`, m.CameraKey, m.At, m.Plants, m.LeafPct, m.GreenPct, m.PinkPct)
+	return err
+}
+
+// Measures lists a camera's measurements since a time, oldest first.
+func (r *VisionRepo) Measures(cameraKey, since string, limit int) ([]VisionMeasure, error) {
+	rows, err := r.db.Query(`SELECT camera_key, at, plants, leaf_pct, green_pct, pink_pct FROM vision_measures
+		WHERE camera_key = ? AND at >= ? ORDER BY at ASC LIMIT ?`, cameraKey, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []VisionMeasure{}
+	for rows.Next() {
+		var m VisionMeasure
+		if err := rows.Scan(&m.CameraKey, &m.At, &m.Plants, &m.LeafPct, &m.GreenPct, &m.PinkPct); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (r *VisionRepo) PruneMeasures(before string) error {
+	_, err := r.db.Exec(`DELETE FROM vision_measures WHERE at < ?`, before)
+	return err
+}

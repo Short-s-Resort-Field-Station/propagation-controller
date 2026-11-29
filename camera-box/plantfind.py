@@ -71,6 +71,15 @@ def find_plants(bgr, settings=None):
         sel = labels[y:y + bh, x:x + bw] == i
         g = int(np.count_nonzero(green[y:y + bh, x:x + bw] & sel))
         p = int(np.count_nonzero(pink[y:y + bh, x:x + bw] & sel))
+        # Shape, for telling a grass from a broad-leaved plant: how elongated
+        # the leaves are (long side over short side of the tightest rotated
+        # rectangle around them) and how much of the box is leaf.
+        pts = cv2.findNonZero((m[y:y + bh, x:x + bw] > 0).astype(np.uint8) & sel.astype(np.uint8))
+        elong = 1.0
+        if pts is not None and len(pts) >= 5:
+            (_, _), (rw, rh), _ = cv2.minAreaRect(pts)
+            if min(rw, rh) > 0:
+                elong = max(rw, rh) / float(min(rw, rh))
         # Score: how much of the box is leaf, and how big the plant is, 0..1.
         fill = leaf / float(bw * bh)
         size = min(1.0, leaf / (min_px * 8.0))
@@ -80,6 +89,8 @@ def find_plants(bgr, settings=None):
             "area": round(leaf / float(w * h), 5),
             "score": round(0.5 * min(1.0, fill * 2) + 0.5 * size, 3),
             "kind": "pink" if p > g else "green",
+            "elong": round(min(elong, 50.0), 2),
+            "fill": round(min(1.0, leaf / float(bw * bh)), 3),
         })
     out.sort(key=lambda d: (round(d["y"] * 10), d["x"]))
     return out

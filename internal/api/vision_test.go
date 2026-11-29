@@ -52,6 +52,8 @@ func newVisionServer(t *testing.T) (*Server, http.Handler) {
 		r.Get("/vision/live/{key}", s.handleVisionLiveGet)
 		r.Put("/vision/live/{key}", s.handleVisionLivePut)
 		r.Get("/vision/live/{key}/plants", s.handleVisionLivePlants)
+		r.Post("/vision/measures", s.handleVisionPostMeasure)
+		r.Get("/vision/water", s.handleVisionWater)
 		r.Get("/vision/captures/{id}", s.handleVisionCapture)
 		r.Put("/vision/captures/{id}/plants", s.handleVisionPutPlants)
 		r.Delete("/vision/captures/{id}/plants", s.handleVisionDeletePlants)

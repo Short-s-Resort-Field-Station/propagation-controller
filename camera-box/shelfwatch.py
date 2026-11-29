@@ -73,6 +73,11 @@ class Box:
         self.live_idle = float(live.get("idle_seconds", 10))
         self.archive_dir = cfg.get("archive_dir", os.path.join(self.work, "archive"))
         self.archive_days = int(cfg.get("archive_days", 365))
+        # Tray measurements (numbers only) every measure_minutes while lit,
+        # for the water-response chart. self.lit follows the controller.
+        self.measure_minutes = float(cfg.get("measure_minutes", 10))
+        self.lit = False
+        self.measured = {}
         self.usb = {}
         self.find = {}  # per-camera plant finder settings
         if cfg.get("usb"):
@@ -125,6 +130,16 @@ class Box:
         with urllib.request.urlopen(req, timeout=15) as r:
             return json.loads(r.read().decode()).get("watching", False)
 
+    def post_measure(self, key, plants):
+        leaf = sum(p["area"] for p in plants) * 100
+        green = sum(p["area"] for p in plants if p["kind"] == "green") * 100
+        body = json.dumps({"camera_key": key, "at": stamp(utc_now()), "plants": len(plants),
+                           "leaf_pct": round(min(leaf, 100), 3), "green_pct": round(min(green, 100), 3),
+                           "pink_pct": round(min(max(leaf - green, 0), 100), 3)}).encode()
+        req = urllib.request.Request(self.api + "/vision/measures", data=body, method="POST", headers={
+            "Content-Type": "application/json", "Authorization": "Bearer " + self.token})
+        urllib.request.urlopen(req, timeout=15).close()
+
     # ---- live view ------------------------------------------------------------
 
     def live_loop(self, key):
@@ -144,6 +159,13 @@ class Box:
                 except Exception as e:
                     if not complained:
                         log("plant finder failed on", key, str(e))
+                if plants is not None and self.lit and \
+                        time.time() - self.measured.get(key, 0) >= self.measure_minutes * 60 - 5:
+                    try:
+                        self.post_measure(key, plants)
+                        self.measured[key] = time.time()
+                    except Exception as e:
+                        log("could not post a measurement for", key, str(e))
                 try:
                     if self.put_live(key, jpeg, plants):
                         wait = self.live_fast
@@ -269,6 +291,7 @@ class Box:
         cfg = self.get_config()
         now = utc_now()
         done = 0
+        self.lit = bool(cfg.get("enabled")) and (bool(cfg.get("lights_on")) or not cfg.get("only_when_lit"))
 
         for cam in cfg.get("cameras", []):
             key = cam["camera_key"]

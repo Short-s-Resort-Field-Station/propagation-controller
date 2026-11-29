@@ -357,3 +357,32 @@ body.console .box-panel, .box-panel { margin-top: 18px; }
 .cm-count { font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.04em; }
 .cm-livebar .cm-count { margin-left: auto; }
 .cm-acts { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+/* Plant names and water response (2026-11-28) */
+.cm-box.sp0 { stroke: #8FD18A; }
+.cm-box.sp1 { stroke: #E6C36A; }
+.cm-box.unsure { stroke: #F1E9D5; stroke-dasharray: 4 3; }
+.cm-box.named { stroke-width: 3px; }
+.cm-labels { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.cm-tag { position: absolute; transform: translate(2px, 2px); font-family: "JetBrains Mono", monospace; font-size: 10px; line-height: 1; letter-spacing: 0.04em; padding: 2px 3px; border-radius: 2px; background: rgba(20, 17, 12, 0.78); color: #F1E9D5; white-space: nowrap; }
+.cm-tag.sp0 { color: #8FD18A; } .cm-tag.sp1 { color: #E6C36A; } .cm-tag.rejected { color: #E0705A; }
+.cm-tag.named { outline: 1px solid currentColor; }
+.cm-key { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-family: "JetBrains Mono", monospace; font-size: 11.5px; letter-spacing: 0.03em; }
+.cm-keyitem { display: inline-flex; align-items: center; gap: 6px; }
+.cm-keyitem i { width: 12px; height: 9px; border: 2px solid currentColor; display: inline-block; }
+.cm-keyitem.sp0 { color: #8FD18A; } .cm-keyitem.sp1 { color: #E6C36A; } .cm-keyitem.unsure i { border-style: dashed; }
+.cm-keyitem.total { margin-left: auto; }
+.cm-waterbox { border-top: 1.5px solid var(--rule); margin-top: 14px; padding-top: 10px; }
+.cm-waterhd { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 12px; align-items: baseline; }
+.cm-legend { font-family: "JetBrains Mono", monospace; font-size: 11px; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.cm-legend i { display: inline-block; width: 14px; height: 3px; margin-left: 6px; }
+.cm-legend i.leaf { background: #8FD18A; } .cm-legend i.moist { background: #7DC4E8; } .cm-legend i.wband { background: rgba(125, 196, 232, 0.3); height: 10px; }
+.cm-water { width: 100%; height: auto; display: block; margin-top: 6px; }
+.cm-water .wband { fill: rgba(125, 196, 232, 0.22); }
+.cm-water .axis { stroke: var(--rule); stroke-width: 1; }
+.cm-water .tick { font-family: "JetBrains Mono", monospace; font-size: 10px; fill: currentColor; opacity: 0.7; }
+.cm-water .tick.leaf { fill: #8FD18A; opacity: 1; } .cm-water .tick.moist { fill: #7DC4E8; opacity: 1; }
+.cm-water path { fill: none; stroke-width: 2; }
+.cm-water path.leaf { stroke: #8FD18A; } .cm-water path.moist { stroke: #7DC4E8; stroke-dasharray: 5 3; }
+.cm-water .leafdot { fill: #8FD18A; }
+.cm-resp { font-family: "JetBrains Mono", monospace; font-size: 11.5px; margin-top: 6px; letter-spacing: 0.02em; }
+.cm-resp .up { color: #8FD18A; } .cm-resp .down { color: #E0705A; }
