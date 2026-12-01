@@ -1,10 +1,11 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
-	"strconv"
-	"time"
+	"strings"
 
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -16,13 +17,10 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 		Limit:     parseIntOr(q.Get("limit"), 100),
 	}
 	var ok bool
-	if filter.From, ok = parseTimeParam(w, q.Get("from"), "from"); !ok {
+	if filter.From, filter.To, ok = timeRange(w, q); !ok {
 		return
 	}
-	if filter.To, ok = parseTimeParam(w, q.Get("to"), "to"); !ok {
-		return
-	}
-	events, err := s.events.List(filter)
+	events, err := s.EventHistory.List(filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -30,15 +28,16 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []storage.Event{}
 	}
-	if currentUser(r) == nil {
+	if !signedIn(r) {
 		redactAccountEvents(events)
+		s.redactAddonEvents(events)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": events})
 }
 
 // Account events name operators. The public page is read-only for anyone
 // not signed in, and "who runs this unit" is not part of what it shows
-// (Austin, 2026-11-13: no names on the public-facing site) — so an
+// (no names on the public-facing site) — so an
 // anonymous caller gets these events with the operator anonymised. Signed-in
 // operators and the rack console see the full record.
 var publicAccountEvents = map[string]string{
@@ -50,8 +49,31 @@ var publicAccountEvents = map[string]string{
 	"user_deleted":        "an operator account was deleted",
 }
 
+// systemActors are the actors that are not people: the controller's own
+// services and the screens' channel labels. The public feed shows any other
+// actor (a person's username, including one since deleted) as "operator".
+// Listing the non-people rather than looking up the people means a failed
+// lookup can never leak a name.
+var systemActors = map[string]bool{
+	"system": true, "startup": true, "api": true, "camera": true, "schedule": true, "scheduler": true,
+	"safety": true, "safety_supervisor": true, "manual_web": true, "manual_touch": true,
+}
+
+// publicActor is how an actor is shown to someone not signed in.
+func publicActor(actor string) string {
+	if actor == "" || systemActors[actor] {
+		return actor
+	}
+	return "operator"
+}
+
 func redactAccountEvents(events []storage.Event) {
 	for i := range events {
+		events[i].DetailsJSON = dropUserDetail(events[i].DetailsJSON)
+		if events[i].Actor != nil {
+			actor := publicActor(*events[i].Actor)
+			events[i].Actor = &actor
+		}
 		msg, ok := publicAccountEvents[events[i].EventType]
 		if !ok {
 			continue
@@ -67,15 +89,11 @@ func redactAccountEvents(events []storage.Event) {
 
 func (s *Server) handleListRelayActions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	from, ok := parseTimeParam(w, q.Get("from"), "from")
+	from, to, ok := timeRange(w, q)
 	if !ok {
 		return
 	}
-	to, ok := parseTimeParam(w, q.Get("to"), "to")
-	if !ok {
-		return
-	}
-	actions, err := s.actions.List(from, to, parseIntOr(q.Get("limit"), 100))
+	actions, err := s.Actions.List(from, to, parseIntOr(q.Get("limit"), 100))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -83,28 +101,65 @@ func (s *Server) handleListRelayActions(w http.ResponseWriter, r *http.Request) 
 	if actions == nil {
 		actions = []storage.RelayAction{}
 	}
+	if !signedIn(r) {
+		for i := range actions {
+			actions[i].RequestedBy = nil
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"relay_actions": actions})
 }
 
-func parseTimeParam(w http.ResponseWriter, value, name string) (*time.Time, bool) {
-	if value == "" {
-		return nil, true
+// The person who asked for a control action (requested_by on relay actions
+// and cycles, the "user" detail on events) is shown to signed-in callers
+// only. A visitor gets the record without it: no "operator" stand-in, the
+// field is simply absent. The screen label (actor, trigger_type) stays.
+
+// redactCycle drops a cycle's requested_by for a caller not signed in, and
+// returns the cycle.
+func redactCycle(r *http.Request, c *storage.Cycle) *storage.Cycle {
+	if c != nil && !signedIn(r) {
+		c.RequestedBy = nil
 	}
-	t, err := time.Parse(time.RFC3339, value)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, name+" must be RFC3339 (e.g. 2026-07-05T12:00:00Z)")
-		return nil, false
-	}
-	return &t, true
+	return c
 }
 
-func parseIntOr(value string, fallback int) int {
-	if value == "" {
-		return fallback
+// dropUserDetail removes the user detail from an event's stored details.
+// Details that do not parse as an object are dropped whole rather than
+// passed on unchecked.
+func dropUserDetail(detailsJSON *string) *string {
+	if detailsJSON == nil || !strings.Contains(*detailsJSON, `"`+eventlog.DetailUser+`"`) {
+		return detailsJSON
 	}
-	n, err := strconv.Atoi(value)
+	var details map[string]any
+	if err := json.Unmarshal([]byte(*detailsJSON), &details); err != nil {
+		return nil
+	}
+	delete(details, eventlog.DetailUser)
+	if len(details) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(details)
 	if err != nil {
-		return fallback
+		return nil
 	}
-	return n
+	out := string(b)
+	return &out
+}
+
+// withoutUser is a copy of an event's live details without the user
+// detail; the hub's map is shared between subscribers, so it is not edited.
+func withoutUser(details map[string]any) map[string]any {
+	if _, ok := details[eventlog.DetailUser]; !ok {
+		return details
+	}
+	out := make(map[string]any, len(details))
+	for k, v := range details {
+		if k != eventlog.DetailUser {
+			out[k] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

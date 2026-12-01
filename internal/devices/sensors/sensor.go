@@ -27,8 +27,8 @@ type RegisterSpec struct {
 	// the sensor is pinned at its range ceiling and the true value is higher
 	// (e.g. the ZTS-3000 EC channel tops out at exactly 20000 µS/cm).
 	ClipAt *float64 `json:"clip_at,omitempty"`
-	// Curve is a substrate calibration (2026-11-15, Austin's weigh-and-wet
-	// run in a Deepot): pairs of [reading after scale/offset, true value],
+	// Curve is a substrate calibration (from a weigh-and-wet run in a
+	// Deepot): pairs of [reading after scale/offset, true value],
 	// ascending by reading. Piecewise linear between points, extended along
 	// the end segments, never below zero. Empty = factory curve as read.
 	Curve [][2]float64 `json:"curve,omitempty"`

@@ -1,0 +1,5 @@
+/* The dial and the drop glyph (gauges.jsx), on every surface. The dial's hub
+   is filled with --gauge-face, which each surface sets to its face colour
+   (console.css, list-face.css). */
+.gauge-dial { flex: none; display: block; }
+.gauge-drop { margin-right: 7px; flex: none; }

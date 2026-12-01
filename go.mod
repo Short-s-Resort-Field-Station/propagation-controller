@@ -3,15 +3,21 @@ module propagation-controller
 go 1.25.0
 
 require (
+	github.com/SherClockHolmes/webpush-go v1.4.0
 	github.com/go-chi/chi/v5 v5.3.0
+	// goburrow/modbus v0.1.0 (2018) and its goburrow/serial layer (2017) are
+	// unmaintained, and the relay board uses go.bug.st/serial, so the daemon
+	// links two serial stacks. It is reliable on the rack; when the sensor bus
+	// is next reworked, replace it with a small RTU framer over
+	// go.bug.st/serial (the probes need only function codes 3, 4 and 6).
 	github.com/goburrow/modbus v0.1.0
 	github.com/rs/zerolog v1.35.1
 	go.bug.st/serial v1.7.1
+	golang.org/x/crypto v0.53.0
 	modernc.org/sqlite v1.53.0
 )
 
 require (
-	github.com/SherClockHolmes/webpush-go v1.4.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/goburrow/serial v0.1.0 // indirect
 	github.com/golang-jwt/jwt/v5 v5.2.1 // indirect
@@ -20,7 +26,6 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/ncruces/go-strftime v1.0.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
-	golang.org/x/crypto v0.53.0 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 	modernc.org/libc v1.73.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

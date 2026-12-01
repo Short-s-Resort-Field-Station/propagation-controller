@@ -5,16 +5,9 @@ package modbus
 
 import (
 	"context"
-	"time"
-)
 
-type Health struct {
-	Status     string            `json:"status"` // online | offline | error | simulated
-	LastSeen   time.Time         `json:"last_seen,omitzero"`
-	LastError  string            `json:"last_error,omitempty"`
-	ErrorCount int               `json:"error_count"`
-	Info       map[string]string `json:"info,omitempty"`
-}
+	"propagation-controller/internal/devices/health"
+)
 
 type Bus interface {
 	Open(ctx context.Context) error
@@ -27,5 +20,5 @@ type Bus interface {
 	// answered anything at all (including Modbus exceptions — an exception
 	// still proves a device is present).
 	Scan(ctx context.Context, start, end uint8) ([]uint8, error)
-	Health(ctx context.Context) Health
+	Health(ctx context.Context) health.Health
 }

@@ -1,0 +1,364 @@
+package irrigation
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"propagation-controller/internal/devices"
+	"propagation-controller/internal/devices/relay"
+	"propagation-controller/internal/safety"
+	"propagation-controller/internal/storage"
+)
+
+func TestMoistureTargetEndsFloodEarly(t *testing.T) {
+	f := newFixture(t)
+	// Configure zone_1 with a moisture target and give it a soil reading
+	// already above the target: the flood should end almost immediately.
+	zone, _ := f.zones.GetByKey("zone_1")
+	target := 35.0
+	cfg, _ := json.Marshal(ZoneConfig{DefaultRunSeconds: 60, DrainSeconds: 0, TargetMoisture: &target})
+	zone.ConfigJSON = string(cfg)
+	if err := f.zones.Update(*zone); err != nil {
+		t.Fatalf("update zone: %v", err)
+	}
+	err := f.readings.InsertBatch(f.resID, []storage.ReadingInsert{
+		{SensorKey: "soil_zone_1_moisture", Value: 40, Unit: "%", Quality: "good", ReadAt: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("insert moisture: %v", err)
+	}
+
+	start := time.Now()
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 30, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("cycle took %v; moisture target should have ended it early", elapsed)
+	}
+}
+
+// TestDrainPhaseHoldsValveOpen verifies the ebb-and-flow drain-back: after the
+// pump stops the shelf's valve stays OPEN for the drain window, the pump is
+// off, and the next shelf cannot start until that valve finally closes.
+func TestDrainPhaseHoldsValveOpen(t *testing.T) {
+	f := newFixture(t)
+	z, _ := f.zones.GetByKey("zone_1")
+	cfg, _ := json.Marshal(ZoneConfig{DefaultRunSeconds: 60, DrainSeconds: 3})
+	z.ConfigJSON = string(cfg)
+	if err := f.zones.Update(*z); err != nil {
+		t.Fatalf("update zone: %v", err)
+	}
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue zone_1: %v", err)
+	}
+
+	// Wait for the drain phase: pump OFF while zone_1's valve (ch 1) stays OPEN.
+	drainSeen := false
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if f.relayState(t, devices.PumpChannel) == relay.Off && f.relayState(t, 1) == relay.On {
+			drainSeen = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !drainSeen {
+		t.Fatal("never observed drain phase (pump off, valve open)")
+	}
+
+	// Request zone_2 during zone_1's drain: its valve (ch 2) must stay closed
+	// and zone_1's valve must still be open — one shelf at a time, drain included.
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_2", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue zone_2: %v", err)
+	}
+	if f.relayState(t, 2) != relay.Off {
+		t.Error("zone_2 valve opened while zone_1 was still draining")
+	}
+	if f.relayState(t, 1) != relay.On {
+		t.Error("zone_1 valve closed before its drain completed")
+	}
+
+	// zone_1 completes and its valve closes; only then does zone_2 run.
+	f.waitCycleResult(t, "zone_1", ResultComplete, 8*time.Second)
+	if f.relayState(t, 1) != relay.Off {
+		t.Error("zone_1 valve still open after cycle complete")
+	}
+	f.waitCycleResult(t, "zone_2", ResultComplete, 8*time.Second)
+}
+
+// TestDrainOnlyOpensValveWithoutPump: the touch-screen "Drain" action opens
+// the shelf's valve for the drain window and never touches the pump.
+func TestDrainOnlyOpensValveWithoutPump(t *testing.T) {
+	f := newFixture(t)
+	z, _ := f.zones.GetByKey("zone_1")
+	cfg, _ := json.Marshal(ZoneConfig{DefaultRunSeconds: 60, DrainSeconds: 2})
+	z.ConfigJSON = string(cfg)
+	if err := f.zones.Update(*z); err != nil {
+		t.Fatalf("update zone: %v", err)
+	}
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DrainOnly: true, TriggerType: "manual_touch"}); err != nil {
+		t.Fatalf("enqueue drain: %v", err)
+	}
+	sawValveOpen := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.relayState(t, devices.PumpChannel) == relay.On {
+			t.Fatal("pump turned on during a drain-only request")
+		}
+		if f.relayState(t, 1) == relay.On {
+			sawValveOpen = true
+		}
+		if sawValveOpen && f.relayState(t, 1) == relay.Off {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !sawValveOpen {
+		t.Fatal("valve never opened for drain")
+	}
+	cycle := f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+	if cycle.TriggerSource == nil || *cycle.TriggerSource != "drain" {
+		t.Errorf("drain cycle not tagged as drain: %+v", cycle.TriggerSource)
+	}
+	if f.relayState(t, 1) != relay.Off {
+		t.Error("valve still open after drain complete")
+	}
+}
+
+// TestAbortedFloodStillDrains: a safety abort mid-flood (reservoir drops below
+// the minimum) stops the pump but holds the valve open for the drain window
+// before closing — the tray must never be left full (2026-11-10).
+func TestAbortedFloodStillDrains(t *testing.T) {
+	f := newFixture(t)
+	z, _ := f.zones.GetByKey("zone_1")
+	cfg, _ := json.Marshal(ZoneConfig{DefaultRunSeconds: 60, DrainSeconds: 3})
+	z.ConfigJSON = string(cfg)
+	if err := f.zones.Update(*z); err != nil {
+		t.Fatalf("update zone: %v", err)
+	}
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 10, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	// Wait for flooding, then drop the reservoir below the safety minimum.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && f.relayState(t, devices.PumpChannel) != relay.On {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if f.relayState(t, devices.PumpChannel) != relay.On {
+		t.Fatal("pump never started")
+	}
+	f.insertLevel(t, 5)
+	// Pump must drop; valve must remain open (draining) rather than slam shut.
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && f.relayState(t, devices.PumpChannel) == relay.On {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if f.relayState(t, devices.PumpChannel) == relay.On {
+		t.Fatal("pump still on after reservoir-low")
+	}
+	f.waitState(t, "zone_1", StateDraining, 3*time.Second)
+	if f.relayState(t, 1) != relay.On {
+		t.Error("valve closed immediately on abort; expected drain-back with valve open")
+	}
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 8*time.Second)
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "safety abort") {
+		t.Errorf("abort reason = %v", cycle.AbortReason)
+	}
+	if f.relayState(t, 1) != relay.Off {
+		t.Error("valve still open after abort-drain finished")
+	}
+}
+
+// TestDrainAllowedUnderReservoirLockout: a reservoir lockout blocks watering
+// but must NOT block a drain — that is exactly when the tray needs emptying.
+func TestDrainAllowedUnderReservoirLockout(t *testing.T) {
+	f := newFixture(t)
+	z, _ := f.zones.GetByKey("zone_1")
+	cfg, _ := json.Marshal(ZoneConfig{DefaultRunSeconds: 60, DrainSeconds: 1})
+	z.ConfigJSON = string(cfg)
+	f.zones.Update(*z)
+	f.insertLevel(t, 5) // below the 20 % minimum → reservoir_low lockout
+	f.waitPumpLocked(t, 3*time.Second)
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 5, TriggerType: "manual_web"}); err == nil {
+		t.Fatal("watering should be refused under reservoir lockout")
+	}
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DrainOnly: true, TriggerType: "manual_touch"}); err != nil {
+		t.Fatalf("drain refused under reservoir lockout: %v", err)
+	}
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+	if f.relayState(t, devices.PumpChannel) == relay.On {
+		t.Fatal("pump ran during drain")
+	}
+}
+
+// TestFloodAbortsWhenValveClosedUnderneath (audit 2.4): a manual valve-off
+// during a flood would dead-head the pump; the engine must notice within
+// about a second and stop the pump.
+func TestFloodAbortsWhenValveClosedUnderneath(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 60, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	f.mgr.SetRelay(context.Background(), 1, relay.Off, "manual_web", "bench script", 0)
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 4*time.Second)
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "during flood") {
+		t.Errorf("abort reason = %v", cycle.AbortReason)
+	}
+	if f.relayState(t, devices.PumpChannel) != relay.Off {
+		t.Error("pump left on after valve closed underneath it")
+	}
+	if !f.hasEvent(t, "irrigation_abort_no_drain") {
+		t.Error("expected irrigation_abort_no_drain (valve already closed, nothing to drain)")
+	}
+}
+
+// TestEstopAbortsWithoutFakeDrain (audit 2.6): e-stop aborts the cycle via
+// the supervisor hook and the engine does not sit "draining" for the drain
+// window with the valve already forced closed.
+func TestEstopAbortsWithoutFakeDrain(t *testing.T) {
+	f := newFixture(t)
+	f.setDrain(t, "zone_1", 10)
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 60, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_2", DurationSeconds: 60, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue zone_2: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	start := time.Now()
+	f.sup.EmergencyStop(context.Background(), "manual_touch", "test")
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 4*time.Second)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("abort took %v; should not wait out the 10 s drain", took)
+	}
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "safety_supervisor") {
+		t.Errorf("abort reason = %v, want the e-stop's stop-all", cycle.AbortReason)
+	}
+	if !f.hasEvent(t, "irrigation_abort_no_drain") {
+		t.Error("expected irrigation_abort_no_drain event")
+	}
+	if st := f.engine.Status(); st.Active != nil || len(st.Queue) != 0 {
+		t.Errorf("engine not idle after e-stop: %+v", st)
+	}
+	f.sup.Reset(context.Background(), "test")
+}
+
+// TestStopDuringDrainRecordsAborted (audit 2.13 F14): a Stop that cuts the
+// drain-back short is an abort, not a complete.
+func TestStopDuringDrainRecordsAborted(t *testing.T) {
+	f := newFixture(t)
+	f.setDrain(t, "zone_1", 5)
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateDraining, 5*time.Second)
+	if err := f.engine.Stop(context.Background(), "zone_1", "manual_touch"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 3*time.Second)
+	if cycle.AbortReason == nil || *cycle.AbortReason != "stopped by manual_touch" {
+		t.Errorf("abort reason = %v", cycle.AbortReason)
+	}
+	if f.relayState(t, 1) != relay.Off {
+		t.Error("valve still open after stop")
+	}
+}
+
+// TestAllOffDuringFloodDoesNotFakeDrain (audit 2.6): the all-off handler
+// stops the engine and then forces every relay off; the engine must not sit
+// "draining" for the drain window with the valve already closed.
+func TestAllOffDuringFloodDoesNotFakeDrain(t *testing.T) {
+	f := newFixture(t)
+	f.setDrain(t, "zone_1", 10)
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 60, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	start := time.Now()
+	f.engine.StopAll(context.Background(), "manual_web")
+	f.mgr.AllOff(context.Background(), "manual_web", "all-off requested")
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 4*time.Second)
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("abort took %v; should not wait out the 10 s drain with the valve closed", took)
+	}
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "stop all") {
+		t.Errorf("abort reason = %v", cycle.AbortReason)
+	}
+	if st := f.engine.Status(); st.Active != nil {
+		t.Errorf("engine still active after all-off: %+v", st.Active)
+	}
+}
+
+// TestPumpNoFlowShutsOffAndLatches: the pump runs past the no-flow mark and
+// the reservoir has not gone down (Austin, 2026-11-28). The pump must stop,
+// the cycle abort, and a manual-clear lockout hold the pump off until a
+// person resets it.
+func TestPumpNoFlowShutsOffAndLatches(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 10, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	// The sensor keeps reporting, and the level has not moved.
+	time.Sleep(100 * time.Millisecond)
+	f.insertLevel(t, 80)
+
+	cycle := f.waitCycleResult(t, "zone_1", ResultAborted, 5*time.Second)
+	if cycle.AbortReason == nil || !strings.Contains(*cycle.AbortReason, "no flow") {
+		t.Errorf("abort reason = %v, want no flow", cycle.AbortReason)
+	}
+	if f.relayState(t, devices.PumpChannel) != relay.Off {
+		t.Error("pump still on after no-flow abort")
+	}
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err == nil ||
+		!strings.Contains(err.Error(), safety.LockoutPumpNoFlow) {
+		t.Errorf("pump not latched out after no-flow: %v", err)
+	}
+	if !f.hasEvent(t, "safety_lockout") {
+		t.Error("no safety_lockout event (this is what pushes to phones)")
+	}
+	// Latched: it does not clear itself, and a new watering is refused.
+	time.Sleep(100 * time.Millisecond)
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err == nil {
+		t.Error("no-flow lockout cleared itself")
+	}
+	if err := f.sup.Reset(context.Background(), "test"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err != nil {
+		t.Errorf("pump still locked after reset: %v", err)
+	}
+}
+
+// TestPumpFlowPassesNoFlowCheck: the reservoir drops as it should, so the
+// flood runs to its end.
+func TestPumpFlowPassesNoFlowCheck(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitState(t, "zone_1", StateFlooding, 3*time.Second)
+	time.Sleep(100 * time.Millisecond)
+	f.insertLevel(t, 70)
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err != nil {
+		t.Errorf("pump locked out on a healthy flood: %v", err)
+	}
+}
+
+// TestNoFlowNeedsAFreshReading: no reading since the pump started means no
+// verdict on the pump; the flood carries on.
+func TestNoFlowNeedsAFreshReading(t *testing.T) {
+	f := newFixture(t)
+	f.engine.noFlowAfter = 300 * time.Millisecond
+	if _, err := f.engine.Enqueue(Request{ZoneKey: "zone_1", DurationSeconds: 1, TriggerType: "manual_web"}); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	f.waitCycleResult(t, "zone_1", ResultComplete, 5*time.Second)
+}

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// SpeciesProfile is a per-species, per-stage saved settings preset (change 3).
+// SpeciesProfile is a per-species, per-stage saved settings preset.
 // SettingsJSON is stored and returned verbatim — the moisture-control settings
 // plus EC/temp target ranges — so the schema stays stable as the settings shape
 // evolves. Validation lives in the API layer.

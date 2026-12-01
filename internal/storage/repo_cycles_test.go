@@ -15,13 +15,13 @@ func TestLastWateringSkipsDrainsAndRefusals(t *testing.T) {
 	secs := func(n int) *int { return &n }
 	str := func(v string) *string { return &v }
 
-	soak, _ := cycles.InsertStart(z.ID, 900, "moisture", nil, nil, nil)
+	soak, _ := cycles.Insert(CycleStart{ZoneID: z.ID, RequestedSeconds: 900, TriggerType: "moisture"})
 	cycles.Finish(soak, secs(900), "complete", nil, nil, nil, nil)
-	drain, _ := cycles.InsertStart(z.ID, 0, "system", str("drain"), nil, nil)
+	drain, _ := cycles.Insert(CycleStart{ZoneID: z.ID, TriggerType: "system", TriggerSource: str("drain")})
 	cycles.Finish(drain, secs(0), "complete", nil, nil, nil, nil)
-	purge, _ := cycles.InsertStart(z.ID, 0, "system", str("purge"), nil, nil)
+	purge, _ := cycles.Insert(CycleStart{ZoneID: z.ID, TriggerType: "system", TriggerSource: str("purge")})
 	cycles.Finish(purge, secs(0), "complete", nil, nil, nil, nil)
-	refused, _ := cycles.InsertStart(z.ID, 900, "manual_web", nil, nil, nil)
+	refused, _ := cycles.Insert(CycleStart{ZoneID: z.ID, RequestedSeconds: 900, TriggerType: "manual_web"})
 	cycles.Finish(refused, nil, "aborted", str("pump is locked out"), nil, nil, nil)
 
 	last, err := cycles.LastForZone(z.ID)

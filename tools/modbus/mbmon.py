@@ -1,21 +1,37 @@
-import serial, struct, sys, time
-PORT='/dev/serial/by-id/usb-FTDI_USB-RS485-WE_FTBCX8VV-if00-port0'
-baud=int(sys.argv[1]); addr=int(sys.argv[2]); secs=int(sys.argv[3])
-def crc(d):
-    c=0xFFFF
-    for b in d:
-        c^=b
-        for _ in range(8):
-            c=(c>>1)^0xA001 if c&1 else c>>1
-    return struct.pack('<H',c)
-s=serial.Serial(PORT,baud,timeout=0.2)
-def rd(fc,reg,n):
-    f=struct.pack('>BBHH',addr,fc,reg,n); f+=crc(f)
-    s.reset_input_buffer(); s.write(f); time.sleep(0.15); r=s.read(300)
-    if len(r)>=5 and crc(r[:-2])==r[-2:] and r[1]==fc:
-        n=r[2]//2; return list(struct.unpack('>'+'H'*n, r[3:3+2*n]))
-    return None
-t0=time.time()
-while time.time()-t0<secs:
-    v=rd(3,0,8)
-    print(f"{time.time()-t0:5.1f}s regs0-7={v}"); sys.stdout.flush(); time.sleep(1)
+#!/usr/bin/env python3
+"""Watch holding registers 0-7 of one Modbus device, once a second.
+
+    python3 mbmon.py BAUD ADDR SECONDS
+
+Prints the registers, or None when no valid reply came. Stop the controller
+daemon first; it owns the bus. Needs pyserial.
+"""
+import sys
+import time
+from typing import List
+
+import rtu
+
+USAGE = "usage: mbmon.py BAUD ADDR SECONDS"
+MAX_SECONDS = 7 * 24 * 60 * 60  # a week
+
+
+def main(argv: List[str]) -> None:
+    if len(argv) != 3:
+        sys.exit(USAGE)
+    baud = rtu.parse_int(argv[0], "BAUD", 1200, 115200)
+    addr = rtu.parse_int(argv[1], "ADDR", 1, 247)
+    seconds = rtu.parse_int(argv[2], "SECONDS", 1, MAX_SECONDS)
+    with rtu.open_port(baud, 0.2) as port:
+        started = time.time()
+        while time.time() - started < seconds:
+            try:
+                values = rtu.read_regs(port, addr, 3, 0, 8)
+            except rtu.ModbusException:
+                values = None
+            print(f"{time.time() - started:5.1f}s regs0-7={values}", flush=True)
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

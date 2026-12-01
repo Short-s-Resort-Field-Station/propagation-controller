@@ -4,14 +4,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"propagation-controller/internal/notify"
 	"propagation-controller/internal/storage"
 )
 
-// Web Push (2026-11-15). Every route needs a real signed-in operator (the
-// rack console's implicit identity cannot subscribe: the kiosk has no phone),
-// and a browser may only read or change its own subscription.
+// Web Push. Every route needs a real signed-in person of any role, Viewers
+// included, since notifications only tell people what the rack did (the
+// rack console's implicit identity cannot subscribe: the kiosk has no
+// phone), and a browser may only read or change its own subscription.
 
 func (s *Server) pushUser(w http.ResponseWriter, r *http.Request) *requestUser {
 	u := currentUser(r)
@@ -23,11 +25,11 @@ func (s *Server) pushUser(w http.ResponseWriter, r *http.Request) *requestUser {
 }
 
 func (s *Server) handlePushVAPID(w http.ResponseWriter, r *http.Request) {
-	if s.push == nil {
+	if s.Push == nil {
 		writeError(w, http.StatusServiceUnavailable, "notifications unavailable")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"public_key": s.push.PublicKey(), "categories": notify.Categories})
+	writeJSON(w, http.StatusOK, map[string]any{"public_key": s.Push.PublicKey(), "categories": notify.Categories()})
 }
 
 type pushBody struct {
@@ -42,7 +44,11 @@ type pushBody struct {
 
 func readPushBody(w http.ResponseWriter, r *http.Request) (*pushBody, bool) {
 	var b pushBody
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<10)).Decode(&b); err != nil || strings.TrimSpace(b.Endpoint) == "" {
+	if err := readJSONLimit(w, r, &b, 8<<10); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return nil, false
+	}
+	if strings.TrimSpace(b.Endpoint) == "" {
 		writeError(w, http.StatusBadRequest, "endpoint required")
 		return nil, false
 	}
@@ -54,9 +60,14 @@ func readPushBody(w http.ResponseWriter, r *http.Request) (*pushBody, bool) {
 }
 
 func pushView(sub *storage.PushSubscription) map[string]any {
+	var lastOK *string // null until a notification has gone through
+	if sub.LastOKAt != nil {
+		v := sub.LastOKAt.UTC().Format(time.RFC3339)
+		lastOK = &v
+	}
 	return map[string]any{
 		"endpoint": sub.Endpoint, "prefs": notify.PrefsFromJSON(sub.PrefsJSON), "label": sub.Label,
-		"created_at": sub.CreatedAt, "last_ok_at": sub.LastOKAt, "failures": sub.Failures,
+		"created_at": sub.CreatedAt.UTC().Format(time.RFC3339), "last_ok_at": lastOK, "failures": sub.Failures,
 	}
 }
 
@@ -70,7 +81,7 @@ func (s *Server) handlePushLookup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sub, err := s.pushRepo.GetByEndpoint(b.Endpoint)
+	sub, err := s.PushRepo.GetByEndpoint(b.Endpoint)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -92,7 +103,7 @@ func (s *Server) handlePushUpsert(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	existing, err := s.pushRepo.GetByEndpoint(b.Endpoint)
+	existing, err := s.PushRepo.GetByEndpoint(b.Endpoint)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -128,15 +139,18 @@ func (s *Server) handlePushUpsert(w http.ResponseWriter, r *http.Request) {
 	if len(sub.Label) > 80 {
 		sub.Label = sub.Label[:80]
 	}
-	if err := s.pushRepo.Upsert(sub); err != nil {
+	if err := s.PushRepo.Upsert(sub); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if existing == nil {
-		s.eventLog.Info("push_subscribed", "an operator enabled phone notifications", u.Username,
+		s.EventLog.Info("push_subscribed", "an operator enabled phone notifications", u.Username,
 			map[string]any{"label": sub.Label})
 	}
-	saved, _ := s.pushRepo.GetByEndpoint(b.Endpoint)
+	saved, err := s.PushRepo.GetByEndpoint(b.Endpoint)
+	if !readBack(w, "subscription", saved, err) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"subscription": pushView(saved)})
 }
 
@@ -150,12 +164,16 @@ func (s *Server) handlePushDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	existing, _ := s.pushRepo.GetByEndpoint(b.Endpoint)
+	existing, err := s.PushRepo.GetByEndpoint(b.Endpoint)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if existing != nil && existing.Username != u.Username {
 		writeError(w, http.StatusForbidden, "this browser is subscribed under another operator")
 		return
 	}
-	if err := s.pushRepo.Delete(b.Endpoint); err != nil {
+	if err := s.PushRepo.Delete(b.Endpoint); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -168,7 +186,7 @@ func (s *Server) handlePushTest(w http.ResponseWriter, r *http.Request) {
 	if u == nil {
 		return
 	}
-	if s.push == nil {
+	if s.Push == nil {
 		writeError(w, http.StatusServiceUnavailable, "notifications unavailable")
 		return
 	}
@@ -176,12 +194,16 @@ func (s *Server) handlePushTest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	sub, _ := s.pushRepo.GetByEndpoint(b.Endpoint)
+	sub, err := s.PushRepo.GetByEndpoint(b.Endpoint)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if sub == nil || sub.Username != u.Username {
 		writeError(w, http.StatusNotFound, "this browser is not subscribed")
 		return
 	}
-	err := s.push.SendTo(r.Context(), *sub, notify.Message{Category: "test", Title: "Propagation Unit 01",
+	err = s.Push.SendTo(r.Context(), *sub, notify.Message{Category: "test", Title: "Propagation Unit 01",
 		Body: "Notifications are working on this device.", Tag: "test"})
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())

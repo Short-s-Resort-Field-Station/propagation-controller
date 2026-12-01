@@ -1,4 +1,4 @@
-// Timeline axis (2026-11-11): ticks scale with the window on the local clock.
+// Timeline axis: ticks scale with the window on the local clock.
 import { describe, it, expect } from 'vitest';
 import { timeTicks, nearest } from './timechart.jsx';
 

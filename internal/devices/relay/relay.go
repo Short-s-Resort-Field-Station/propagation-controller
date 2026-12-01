@@ -7,7 +7,8 @@ package relay
 
 import (
 	"context"
-	"time"
+
+	"propagation-controller/internal/devices/health"
 )
 
 type State string
@@ -21,21 +22,13 @@ const (
 
 const NumChannels = 8
 
-type Health struct {
-	Status     string            `json:"status"` // online | offline | error | simulated
-	LastSeen   time.Time         `json:"last_seen,omitzero"`
-	LastError  string            `json:"last_error,omitempty"`
-	ErrorCount int               `json:"error_count"`
-	Info       map[string]string `json:"info,omitempty"`
-}
-
 type Controller interface {
 	Open(ctx context.Context) error
 	Close() error
 	SetChannel(ctx context.Context, channel int, state State) error
 	GetChannel(ctx context.Context, channel int) (State, error)
 	GetAll(ctx context.Context) (map[int]State, error)
-	Health(ctx context.Context) Health
+	Health(ctx context.Context) health.Health
 }
 
 func validChannel(channel int) bool {

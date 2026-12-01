@@ -1,89 +1,57 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"propagation-controller/internal/lighting"
-	"propagation-controller/internal/species"
 )
 
 func (s *Server) handleLightingStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.lighting.Status(r.Context()))
+	writeJSON(w, http.StatusOK, s.Lighting.Status(r.Context()))
 }
 
 // --- circulation fans: the lighting scheduler bound to the fan relay ---
 
-func (s *Server) fanSvc(w http.ResponseWriter) *lighting.Service {
-	if s.fans == nil {
-		writeError(w, http.StatusServiceUnavailable, "fan schedule service not configured")
-	}
-	return s.fans
-}
-
 func (s *Server) handleFanStatus(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		writeJSON(w, http.StatusOK, svc.Status(r.Context()))
-	}
+	writeJSON(w, http.StatusOK, s.Fans.Status(r.Context()))
 }
 func (s *Server) handleFanOn(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.scheduledSet(w, r, svc, "on")
-	}
+	s.scheduledSet(w, r, s.Fans, lighting.ModeOn)
 }
 func (s *Server) handleFanOff(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.scheduledSet(w, r, svc, "off")
-	}
+	s.scheduledSet(w, r, s.Fans, lighting.ModeOff)
 }
 
-// handleFanAuto clears a manual fan override. The dashboard and the rack
-// panel have always posted /fans/auto and /lighting/auto; until 2026-11-17
-// neither route existed, so "Auto" returned 404 and an override could only
-// lapse or be replaced by another one.
+// handleFanAuto clears a manual fan override and hands the fans back to
+// their schedule.
 func (s *Server) handleFanAuto(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.scheduledSet(w, r, svc, "auto")
-	}
+	s.scheduledSet(w, r, s.Fans, lighting.ModeAuto)
 }
 
 func (s *Server) handleFanOverride(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.scheduledSet(w, r, svc, "")
-	}
+	s.scheduledSet(w, r, s.Fans, "")
 }
 func (s *Server) handleGetFanSchedule(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.getSchedule(w, svc, "no fan schedule configured")
-	}
+	s.getSchedule(w, s.Fans, "no fan schedule configured")
 }
 func (s *Server) handlePutFanSchedule(w http.ResponseWriter, r *http.Request) {
-	if svc := s.fanSvc(w); svc != nil {
-		s.putSchedule(w, r, svc)
-	}
+	s.putSchedule(w, r, s.Fans)
 }
 
-type lightingOverrideRequest struct {
-	Actor          string `json:"actor"`
-	ExpiresMinutes int    `json:"expires_minutes"`
-	Mode           string `json:"mode"` // only used by /override
+type overrideRequest struct {
+	Actor          string        `json:"actor"`
+	ExpiresMinutes int           `json:"expires_minutes"`
+	Mode           lighting.Mode `json:"mode"` // only used by /override
 }
 
-func (s *Server) lightingSet(w http.ResponseWriter, r *http.Request, mode string) {
-	s.scheduledSet(w, r, s.lighting, mode)
-}
-
-func (s *Server) scheduledSet(w http.ResponseWriter, r *http.Request, svc *lighting.Service, mode string) {
-	var req lightingOverrideRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
+func (s *Server) scheduledSet(w http.ResponseWriter, r *http.Request, svc *lighting.Service, mode lighting.Mode) {
+	var req overrideRequest
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
 	if mode == "" {
 		mode = req.Mode
 	}
-	if mode != "on" && mode != "off" && mode != "auto" {
+	if mode != lighting.ModeOn && mode != lighting.ModeOff && mode != lighting.ModeAuto {
 		writeError(w, http.StatusBadRequest, `mode must be "on", "off", or "auto"`)
 		return
 	}
@@ -97,27 +65,27 @@ func (s *Server) scheduledSet(w http.ResponseWriter, r *http.Request, svc *light
 }
 
 func (s *Server) handleLightingOn(w http.ResponseWriter, r *http.Request) {
-	s.lightingSet(w, r, "on")
+	s.scheduledSet(w, r, s.Lighting, lighting.ModeOn)
 }
 
 func (s *Server) handleLightingOff(w http.ResponseWriter, r *http.Request) {
-	s.lightingSet(w, r, "off")
+	s.scheduledSet(w, r, s.Lighting, lighting.ModeOff)
 }
 
 func (s *Server) handleLightingAuto(w http.ResponseWriter, r *http.Request) {
-	s.lightingSet(w, r, "auto")
+	s.scheduledSet(w, r, s.Lighting, lighting.ModeAuto)
 }
 
 func (s *Server) handleLightingOverride(w http.ResponseWriter, r *http.Request) {
-	s.lightingSet(w, r, "")
+	s.scheduledSet(w, r, s.Lighting, "")
 }
 
 func (s *Server) handleGetLightingSchedule(w http.ResponseWriter, r *http.Request) {
-	s.getSchedule(w, s.lighting, "no lighting schedule configured")
+	s.getSchedule(w, s.Lighting, "no lighting schedule configured")
 }
 
 func (s *Server) handlePutLightingSchedule(w http.ResponseWriter, r *http.Request) {
-	s.putSchedule(w, r, s.lighting)
+	s.putSchedule(w, r, s.Lighting)
 }
 
 func (s *Server) getSchedule(w http.ResponseWriter, svc *lighting.Service, missing string) {
@@ -135,17 +103,13 @@ func (s *Server) getSchedule(w http.ResponseWriter, svc *lighting.Service, missi
 
 func (s *Server) putSchedule(w http.ResponseWriter, r *http.Request, svc *lighting.Service) {
 	var sch lighting.Schedule
-	if err := json.NewDecoder(r.Body).Decode(&sch); err != nil {
+	if err := readJSON(w, r, &sch); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if err := svc.PutSchedule(sch, "api"); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := svc.PutSchedule(sch, eventActor(r)); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, sch)
-}
-
-func (s *Server) handleListSpecies(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"species": species.Catalog})
 }

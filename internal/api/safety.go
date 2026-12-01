@@ -1,14 +1,13 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 )
 
 func (s *Server) handleSafetyStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.safety.Status(r.Context()))
+	writeJSON(w, http.StatusOK, s.Safety.Status(r.Context()))
 }
 
 func (s *Server) handleEmergencyStop(w http.ResponseWriter, r *http.Request) {
@@ -17,33 +16,27 @@ func (s *Server) handleEmergencyStop(w http.ResponseWriter, r *http.Request) {
 		Actor  string `json:"actor"`
 	}
 	// Body optional: an emergency stop must work from a bare curl.
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
-	s.safety.EmergencyStop(r.Context(), actor, req.Reason)
-	writeJSON(w, http.StatusOK, s.safety.Status(r.Context()))
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
+	s.Safety.EmergencyStop(r.Context(), actor, req.Reason)
+	writeJSON(w, http.StatusOK, s.Safety.Status(r.Context()))
 }
 
 func (s *Server) handleSafetyReset(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Actor string `json:"actor"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
-	if err := s.safety.Reset(actor); err != nil {
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
+	if err := s.Safety.Reset(r.Context(), actor); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.safety.Status(r.Context()))
+	writeJSON(w, http.StatusOK, s.Safety.Status(r.Context()))
 }
 
 func (s *Server) handleListLockouts(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"lockouts": s.safety.Status(r.Context()).Lockouts})
+	writeJSON(w, http.StatusOK, map[string]any{"lockouts": s.Safety.Status(r.Context()).Lockouts})
 }
 
 func (s *Server) handleClearLockout(w http.ResponseWriter, r *http.Request) {
@@ -51,12 +44,9 @@ func (s *Server) handleClearLockout(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Actor string `json:"actor"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
-	if err := s.safety.ClearLockout(key, actor); err != nil {
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
+	if err := s.Safety.ClearLockout(r.Context(), key, actor); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}

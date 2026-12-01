@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"propagation-controller/internal/devices/health"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,12 +30,12 @@ type NumatoUSB struct {
 	mu     sync.Mutex
 	port   io.ReadWriteCloser
 	openFn func(name string) (io.ReadWriteCloser, error)
-	health Health
+	health health.Health
 	// wantOpen is set by Open and cleared by Close. While set, a port lost
 	// to an I/O error is reopened on the next command, at most once per
 	// numatoReopenBackoff — the board holds its relays on external 12 V, so
 	// a pump left on behind a dead USB link must become reachable again
-	// without a daemon restart (audit 2026-11-10, 2.2b).
+	// without a daemon restart.
 	wantOpen   bool
 	nextReopen time.Time
 }
@@ -48,7 +49,7 @@ func NewNumatoUSB(portName string) *NumatoUSB {
 	return &NumatoUSB{
 		portName: portName,
 		openFn:   openSerialPort,
-		health:   Health{Status: "offline", Info: map[string]string{"port": portName}},
+		health:   health.Health{Status: "offline", Info: map[string]string{"port": portName}},
 	}
 }
 
@@ -228,7 +229,7 @@ func (n *NumatoUSB) GetAll(ctx context.Context) (map[int]State, error) {
 	return states, nil
 }
 
-func (n *NumatoUSB) Health(ctx context.Context) Health {
+func (n *NumatoUSB) Health(ctx context.Context) health.Health {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	h := n.health

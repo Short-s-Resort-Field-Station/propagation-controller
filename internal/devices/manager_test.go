@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"propagation-controller/internal/devices/relay"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 
 	"github.com/rs/zerolog"
@@ -24,8 +24,8 @@ func newTestManager(t *testing.T) (*Manager, *storage.RelayActionRepo) {
 		t.Fatalf("migrate: %v", err)
 	}
 	actions := storage.NewRelayActionRepo(db)
-	eventLog := logging.NewEventLogger(zerolog.Nop(), storage.NewEventRepo(db))
-	mgr := NewManager(relay.NewMock(), "mock", actions, storage.NewDeviceRepo(db), eventLog, true)
+	eventLog := eventlog.New(zerolog.Nop(), storage.NewEventRepo(db), nil)
+	mgr := NewManager(Deps{Controller: relay.NewMock(), Driver: "mock", Actions: actions, Devices: storage.NewDeviceRepo(db), Events: eventLog, Simulation: true})
 	if err := mgr.Start(context.Background()); err != nil {
 		t.Fatalf("manager start: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestStartForcesPumpAndValvesOff(t *testing.T) {
 			offByStartup[a.RelayChannel] = true
 		}
 	}
-	for _, ch := range SafeOffChannels {
+	for _, ch := range SafeOffChannels() {
 		if !offByStartup[ch] {
 			t.Errorf("relay %d not forced off at startup", ch)
 		}
@@ -92,7 +92,7 @@ func TestStartForcesPumpAndValvesOff(t *testing.T) {
 // leave a valve open after a crash (audit 2026-11-10, 2.5).
 func TestSafeOffChannelsCoverEverythingButLights(t *testing.T) {
 	seen := map[int]bool{}
-	for _, ch := range SafeOffChannels {
+	for _, ch := range SafeOffChannels() {
 		seen[ch] = true
 	}
 	for ch := 1; ch <= relay.NumChannels; ch++ {
@@ -151,11 +151,29 @@ func TestNewCommandCancelsPendingTimeout(t *testing.T) {
 	if _, err := mgr.SetRelay(ctx, 4, relay.On, "manual_web", "first", 1); err != nil {
 		t.Fatalf("SetRelay: %v", err)
 	}
+	mgr.mu.Lock()
+	first := mgr.timers[4]
+	mgr.mu.Unlock()
+	if first == nil {
+		t.Fatal("a 1 s timeout left no pending timer")
+	}
 	// Re-command with no timeout; the 1s timer must not fire afterwards.
+	// Instead of sleeping past the deadline, check the timer itself: the
+	// new command must have stopped it and left nothing pending.
 	if _, err := mgr.SetRelay(ctx, 4, relay.On, "manual_web", "second, no timeout", 0); err != nil {
 		t.Fatalf("SetRelay: %v", err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	mgr.mu.Lock()
+	pending, ok := mgr.timers[4]
+	mgr.mu.Unlock()
+	if ok {
+		t.Errorf("a timer is still pending on relay 4 after a no-timeout command: %v", pending)
+	}
+	// Stop reports true only for a timer that was still armed: the first
+	// command's timer must already be stopped.
+	if first.Stop() {
+		t.Error("the first command's timeout was still armed (stale timeout would fire)")
+	}
 	info, _ := mgr.GetRelay(ctx, 4)
 	if info.State != relay.On {
 		t.Errorf("relay 4 = %v, want on (stale timeout fired)", info.State)

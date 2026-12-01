@@ -43,11 +43,11 @@ func TestMigrateAndRoundTrip(t *testing.T) {
 	}
 
 	devices := NewDeviceRepo(db)
-	if err := devices.Upsert("relay_controller", "Numato", "relay_controller", "mock", "{}", "simulated"); err != nil {
+	if err := devices.Upsert(Device{DeviceKey: "relay_controller", Name: "Numato", Type: "relay_controller", Driver: "mock", ConfigJSON: "{}", Status: "simulated"}); err != nil {
 		t.Fatalf("upsert device: %v", err)
 	}
 	// Upsert again must update, not duplicate.
-	if err := devices.Upsert("relay_controller", "Numato 8ch", "relay_controller", "mock", "{}", "online"); err != nil {
+	if err := devices.Upsert(Device{DeviceKey: "relay_controller", Name: "Numato 8ch", Type: "relay_controller", Driver: "mock", ConfigJSON: "{}", Status: "online"}); err != nil {
 		t.Fatalf("second upsert: %v", err)
 	}
 	list, err := devices.List()

@@ -13,7 +13,7 @@ import (
 
 	"propagation-controller/internal/devices"
 	"propagation-controller/internal/devices/relay"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -24,7 +24,7 @@ type fixture struct {
 	devices  *storage.DeviceRepo
 	settings *storage.SettingsRepo
 	events   *storage.EventRepo
-	eventLog *logging.EventLogger
+	eventLog *eventlog.Logger
 	resID    int64
 }
 
@@ -56,6 +56,20 @@ func newFixture(t *testing.T, cfg Config) *fixture {
 
 func newFixtureWith(t *testing.T, cfg Config, ctrl relay.Controller) *fixture {
 	t.Helper()
+	return newFixtureInterval(t, cfg, ctrl, 20*time.Millisecond)
+}
+
+// newManualFixture starts the supervisor with a ticker that never fires
+// during a test, so the test drives every tick itself with f.tick. Use it
+// for "X must not happen" assertions: a fixed sleep on a loaded machine may
+// see zero ticks and pass for the wrong reason.
+func newManualFixture(t *testing.T, cfg Config, ctrl relay.Controller) *fixture {
+	t.Helper()
+	return newFixtureInterval(t, cfg, ctrl, time.Hour)
+}
+
+func newFixtureInterval(t *testing.T, cfg Config, ctrl relay.Controller, interval time.Duration) *fixture {
+	t.Helper()
 	db, err := storage.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
@@ -69,14 +83,14 @@ func newFixtureWith(t *testing.T, cfg Config, ctrl relay.Controller) *fixture {
 	deviceRepo := storage.NewDeviceRepo(db)
 	settings := storage.NewSettingsRepo(db)
 	eventRepo := storage.NewEventRepo(db)
-	eventLog := logging.NewEventLogger(zerolog.Nop(), eventRepo)
+	eventLog := eventlog.New(zerolog.Nop(), eventRepo, nil)
 
-	mgr := devices.NewManager(ctrl, "mock", storage.NewRelayActionRepo(db), deviceRepo, eventLog, true)
+	mgr := devices.NewManager(devices.Deps{Controller: ctrl, Driver: "mock", Actions: storage.NewRelayActionRepo(db), Devices: deviceRepo, Events: eventLog, Simulation: true})
 	if err := mgr.Start(context.Background()); err != nil {
 		t.Fatalf("manager start: %v", err)
 	}
 
-	if err := deviceRepo.Upsert("reservoir_level", "Reservoir", "reservoir_sensor", "generic_modbus", "{}", "simulated"); err != nil {
+	if err := deviceRepo.Upsert(storage.Device{DeviceKey: "reservoir_level", Name: "Reservoir", Type: "reservoir_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"}); err != nil {
 		t.Fatalf("upsert reservoir device: %v", err)
 	}
 	dev, err := deviceRepo.GetByKey("reservoir_level")
@@ -89,7 +103,7 @@ func newFixtureWith(t *testing.T, cfg Config, ctrl relay.Controller) *fixture {
 		t.Fatalf("seed safety config: %v", err)
 	}
 
-	sup := NewSupervisor(mgr, readings, settings, eventLog, zerolog.Nop(), 20*time.Millisecond)
+	sup := NewSupervisor(Deps{Manager: mgr, Readings: readings, Settings: settings, Events: eventLog, Log: zerolog.Nop(), Interval: interval})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := sup.Start(ctx); err != nil {
@@ -103,13 +117,20 @@ func newFixtureWith(t *testing.T, cfg Config, ctrl relay.Controller) *fixture {
 // would, and returns it started.
 func (f *fixture) restart(t *testing.T) *Supervisor {
 	t.Helper()
-	sup := NewSupervisor(f.mgr, f.readings, f.settings, f.eventLog, zerolog.Nop(), 20*time.Millisecond)
+	sup := NewSupervisor(Deps{Manager: f.mgr, Readings: f.readings, Settings: f.settings, Events: f.eventLog, Log: zerolog.Nop(), Interval: 20 * time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	if err := sup.Start(ctx); err != nil {
 		t.Fatalf("supervisor restart: %v", err)
 	}
 	return sup
+}
+
+// tick runs n supervisor ticks synchronously.
+func (f *fixture) tick(n int) {
+	for i := 0; i < n; i++ {
+		f.sup.tick(context.Background())
+	}
 }
 
 func (f *fixture) countEvents(t *testing.T, eventType string) int {
@@ -236,13 +257,13 @@ func TestEmergencyStopForcesOffAndLatches(t *testing.T) {
 		t.Error("estop loop did not re-force valve off")
 	}
 
-	if err := f.sup.Reset("manual_web"); err != nil {
+	if err := f.sup.Reset(context.Background(), "manual_web"); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
 	if err := f.sup.Authorize(3, relay.On); err != nil {
 		t.Errorf("relay-on should be allowed after reset: %v", err)
 	}
-	if err := f.sup.Reset("manual_web"); err == nil {
+	if err := f.sup.Reset(context.Background(), "manual_web"); err == nil {
 		t.Error("second reset should fail when estop not active")
 	}
 }
@@ -260,7 +281,7 @@ func TestPumpMaxRuntimeEnforced(t *testing.T) {
 		t.Error("pump-on should be denied while locked out")
 	}
 	// Manual-clear lockout: cannot auto-clear, must be cleared explicitly.
-	if err := f.sup.ClearLockout(LockoutPumpMaxRuntime, "manual_web"); err != nil {
+	if err := f.sup.ClearLockout(context.Background(), LockoutPumpMaxRuntime, "manual_web"); err != nil {
 		t.Fatalf("clear lockout: %v", err)
 	}
 	if err := f.sup.Authorize(devices.PumpChannel, relay.On); err != nil {
@@ -278,7 +299,7 @@ func TestReservoirLowLockoutAndRecovery(t *testing.T) {
 		t.Error("pump-on should be denied while reservoir low")
 	}
 	// Auto lockout refuses manual clearing.
-	if err := f.sup.ClearLockout(LockoutReservoirLow, "manual_web"); err == nil {
+	if err := f.sup.ClearLockout(context.Background(), LockoutReservoirLow, "manual_web"); err == nil {
 		t.Error("auto lockout should not be manually clearable")
 	}
 	// Pump running during lockout gets forced off.
@@ -340,13 +361,13 @@ func TestEstopAndManualLockoutSurviveRestart(t *testing.T) {
 
 	// One reset clears the e-stop and the latched lockout (2026-11-17), and
 	// that persists too: a third start sees a clean slate.
-	if err := sup2.Reset("manual_web"); err != nil {
+	if err := sup2.Reset(context.Background(), "manual_web"); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
 	if st := sup2.Status(ctx); st.EmergencyStop.Active || len(st.Lockouts) != 0 {
 		t.Fatalf("reset left something latched: %+v", st)
 	}
-	if err := sup2.Reset("manual_web"); err == nil {
+	if err := sup2.Reset(context.Background(), "manual_web"); err == nil {
 		t.Error("a second reset with nothing latched should say so")
 	}
 	sup3 := f.restart(t)
@@ -364,7 +385,7 @@ func TestResetClearsLatchedLockoutWithoutEstop(t *testing.T) {
 	f.insertLevel(t, 80, time.Now())
 	f.mgr.SetRelay(ctx, devices.PumpChannel, relay.On, "manual_web", "runtime test", 0)
 	f.waitLockout(t, LockoutPumpMaxRuntime, true, 4*time.Second)
-	if err := f.sup.Reset("manual_touch"); err != nil {
+	if err := f.sup.Reset(context.Background(), "manual_touch"); err != nil {
 		t.Fatalf("reset: %v", err)
 	}
 	if st := f.sup.Status(ctx); len(st.Lockouts) != 0 {
@@ -377,27 +398,29 @@ func TestResetClearsLatchedLockoutWithoutEstop(t *testing.T) {
 // forced off unless the engine says a cycle owns it.
 func TestRelayUnreachableLoggedOnceAndPumpForcedOffOnRecovery(t *testing.T) {
 	ctrl := &flakyController{Controller: relay.NewMock()}
-	f := newFixtureWith(t, testConfig(), ctrl)
+	f := newManualFixture(t, testConfig(), ctrl)
 	ctx := context.Background()
 	f.insertLevel(t, 80, time.Now())
 
 	f.mgr.SetRelay(ctx, devices.PumpChannel, relay.On, "manual_web", "orphan", 0)
 	ctrl.failing.Store(true)
-	f.waitEvent(t, "relay_controller_unreachable", 2*time.Second)
-	time.Sleep(100 * time.Millisecond) // several failing ticks
+	f.tick(5) // several failing ticks
 	if n := f.countEvents(t, "relay_controller_unreachable"); n != 1 {
 		t.Fatalf("unreachable logged %d times, want once per outage", n)
 	}
 	ctrl.failing.Store(false)
-	f.waitPumpState(t, relay.Off, 2*time.Second)
+	f.tick(1)
+	if info, _ := f.mgr.GetRelay(ctx, devices.PumpChannel); info.State != relay.Off {
+		t.Fatal("orphan pump not forced off on the first tick after recovery")
+	}
 
 	// Same outage with the engine claiming the pump: left alone.
 	f.sup.SetPumpExpected(true)
 	f.mgr.SetRelay(ctx, devices.PumpChannel, relay.On, "system", "irrigation cycle", 0)
 	ctrl.failing.Store(true)
-	time.Sleep(100 * time.Millisecond)
+	f.tick(5)
 	ctrl.failing.Store(false)
-	time.Sleep(100 * time.Millisecond)
+	f.tick(5)
 	if info, _ := f.mgr.GetRelay(ctx, devices.PumpChannel); info.State != relay.On {
 		t.Error("pump owned by a running cycle was forced off on recovery")
 	}
@@ -413,13 +436,13 @@ func TestRelayUnreachableLoggedOnceAndPumpForcedOffOnRecovery(t *testing.T) {
 func TestSetPumpExpectedFalseClosesRuntimeWindow(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxPumpRuntimeSeconds = 60
-	f := newFixture(t, cfg)
+	f := newManualFixture(t, cfg, relay.NewMock())
 	ctx := context.Background()
 	f.insertLevel(t, 80, time.Now())
 
 	f.sup.SetPumpExpected(true)
 	f.mgr.SetRelay(ctx, devices.PumpChannel, relay.On, "system", "cycle", 0)
-	time.Sleep(60 * time.Millisecond)
+	f.tick(1)
 	if !f.sup.Status(ctx).Pump.Running {
 		t.Fatal("supervisor did not see the pump running")
 	}
@@ -427,5 +450,30 @@ func TestSetPumpExpectedFalseClosesRuntimeWindow(t *testing.T) {
 	f.sup.SetPumpExpected(false)
 	if st := f.sup.Status(ctx); st.Pump.Running {
 		t.Error("runtime window still open after the engine reported pump stop")
+	}
+}
+
+// blindController reads fail but writes work: the board took the command
+// but its state can't be read back.
+type blindController struct{ relay.Controller }
+
+func (b blindController) GetAll(ctx context.Context) (map[int]relay.State, error) {
+	return nil, errors.New("read timeout")
+}
+
+// When the relay states can't be read, the safe state is still forced:
+// every safe-off channel is switched off blind, and the event says so.
+func TestForceSafeStateWithoutASnapshot(t *testing.T) {
+	inner := relay.NewMock()
+	f := newFixtureWith(t, DefaultConfig(), blindController{inner})
+	if err := inner.SetChannel(context.Background(), devices.PumpChannel, relay.On); err != nil {
+		t.Fatal(err)
+	}
+	f.sup.forceSafeState(context.Background(), false, "test")
+	if st, _ := inner.GetChannel(context.Background(), devices.PumpChannel); st != relay.Off {
+		t.Fatalf("pump is %s after a blind safe-off", st)
+	}
+	if f.countEvents(t, "safe_state_unverified") != 1 {
+		t.Error("the blind safe-off must be logged")
 	}
 }

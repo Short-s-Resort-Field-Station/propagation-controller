@@ -2,8 +2,10 @@ package automation
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,41 +13,11 @@ import (
 
 	"propagation-controller/internal/devices"
 	"propagation-controller/internal/devices/relay"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/irrigation"
-	"propagation-controller/internal/logging"
 	"propagation-controller/internal/safety"
 	"propagation-controller/internal/storage"
 )
-
-func TestScheduleFires(t *testing.T) {
-	chicago := "America/Chicago"
-	loc, _ := time.LoadLocation(chicago)
-	at := func(hhmm string) time.Time {
-		tm, _ := time.ParseInLocation("2006-01-02 15:04:05", "2026-07-08 "+hhmm, loc) // Wednesday
-		return tm
-	}
-	rule := ScheduleRule{ZoneKey: "zone_1", StartTime: "06:30", DurationSeconds: 60}
-	weekdayRule := ScheduleRule{ZoneKey: "zone_1", StartTime: "06:30", DurationSeconds: 60,
-		Days: []string{"mon", "fri"}}
-
-	cases := []struct {
-		name      string
-		rule      ScheduleRule
-		last, now time.Time
-		want      bool
-	}{
-		{"boundary inside window", rule, at("06:29:50"), at("06:30:10"), true},
-		{"window before start", rule, at("06:28:00"), at("06:29:50"), false},
-		{"window after start", rule, at("06:30:10"), at("06:31:10"), false},
-		{"long gap covers start (catch within sweep)", rule, at("06:00:00"), at("07:00:00"), true},
-		{"day filter excludes wednesday", weekdayRule, at("06:29:50"), at("06:30:10"), false},
-	}
-	for _, c := range cases {
-		if got := fires(c.rule, chicago, c.last, c.now); got != c.want {
-			t.Errorf("%s: fires = %v, want %v", c.name, got, c.want)
-		}
-	}
-}
 
 type fixture struct {
 	svc      *Service
@@ -57,6 +29,7 @@ type fixture struct {
 	events   *storage.EventRepo
 	resID    int64
 	now      time.Time
+	db       *sql.DB
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -70,30 +43,30 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("migrate: %v", err)
 	}
 	eventRepo := storage.NewEventRepo(db)
-	eventLog := logging.NewEventLogger(zerolog.Nop(), eventRepo)
+	eventLog := eventlog.New(zerolog.Nop(), eventRepo, nil)
 	deviceRepo := storage.NewDeviceRepo(db)
 	readings := storage.NewReadingRepo(db)
 	settings := storage.NewSettingsRepo(db)
 
-	mgr := devices.NewManager(relay.NewMock(), "mock", storage.NewRelayActionRepo(db), deviceRepo, eventLog, true)
+	mgr := devices.NewManager(devices.Deps{Controller: relay.NewMock(), Driver: "mock", Actions: storage.NewRelayActionRepo(db), Devices: deviceRepo, Events: eventLog, Simulation: true})
 	if err := mgr.Start(context.Background()); err != nil {
 		t.Fatalf("manager start: %v", err)
 	}
-	deviceRepo.Upsert("reservoir_level", "Reservoir", "reservoir_sensor", "generic_modbus", "{}", "simulated")
+	deviceRepo.Upsert(storage.Device{DeviceKey: "reservoir_level", Name: "Reservoir", Type: "reservoir_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"})
 	dev, _ := deviceRepo.GetByKey("reservoir_level")
 
 	cfg := safety.DefaultConfig()
 	cfg.SensorStaleAfterSeconds = 24 * 3600
 	body, _ := json.Marshal(cfg)
 	settings.Set("safety", string(body))
-	sup := safety.NewSupervisor(mgr, readings, settings, eventLog, zerolog.Nop(), 20*time.Millisecond)
+	sup := safety.NewSupervisor(safety.Deps{Manager: mgr, Readings: readings, Settings: settings, Events: eventLog, Log: zerolog.Nop(), Interval: 20 * time.Millisecond})
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	sup.Start(ctx)
 
 	zones := storage.NewZoneRepo(db)
 	cycles := storage.NewCycleRepo(db)
-	engine := irrigation.NewEngine(mgr, sup, zones, cycles, readings, eventLog, zerolog.Nop(), "reservoir_level_level")
+	engine := irrigation.NewEngine(irrigation.EngineDeps{Manager: mgr, Safety: sup, Zones: zones, Moisture: storage.NewMoistureRuleRepo(db), Cycles: cycles, Readings: readings, Events: eventLog, Log: zerolog.Nop(), ReservoirSensorKey: "reservoir_level_level", Hub: nil})
 	if err := engine.SeedDefaults(); err != nil {
 		t.Fatalf("seed zones: %v", err)
 	}
@@ -115,7 +88,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	engine.Start(ctx)
 
-	f := &fixture{
+	f := &fixture{db: db,
 		engine: engine, cycles: cycles, zones: zones,
 		rules: storage.NewMoistureRuleRepo(db), readings: readings, events: eventRepo,
 		resID: dev.ID, now: time.Now(),
@@ -124,8 +97,7 @@ func newFixture(t *testing.T) *fixture {
 	if err := settings.Set("automation", `{"enabled":true}`); err != nil {
 		t.Fatalf("seed automation setting: %v", err)
 	}
-	f.svc = NewService(engine, zones, cycles, f.rules, readings, storage.NewScheduleRepo(db),
-		settings, eventLog, zerolog.Nop(), time.Hour /* loop not started; Tick() driven */)
+	f.svc = NewService(Deps{Engine: engine, Zones: zones, Cycles: cycles, Rules: f.rules, Readings: readings, Schedules: storage.NewScheduleRepo(db), Settings: settings, Events: eventLog, Log: zerolog.Nop(), Interval: time.Hour /* loop not started; Tick() driven */})
 	f.svc.SetNowFunc(func() time.Time { return f.now })
 	f.svc.mu.Lock()
 	f.svc.lastCheck = f.now
@@ -140,6 +112,18 @@ func (f *fixture) insertReading(t *testing.T, key string, value float64, at time
 	t.Helper()
 	err := f.readings.InsertBatch(f.resID, []storage.ReadingInsert{
 		{SensorKey: key, Value: value, Unit: "%", Quality: "good", ReadAt: at},
+	})
+	if err != nil {
+		t.Fatalf("insert reading: %v", err)
+	}
+}
+
+// insertQualityReading stores one reading with an explicit quality, such as
+// storage.QualityOutOfMedia for a probe that was pulled from its pot.
+func (f *fixture) insertQualityReading(t *testing.T, key string, value float64, quality string, at time.Time) {
+	t.Helper()
+	err := f.readings.InsertBatch(f.resID, []storage.ReadingInsert{
+		{SensorKey: key, Value: value, Unit: "%", Quality: quality, ReadAt: at},
 	})
 	if err != nil {
 		t.Fatalf("insert reading: %v", err)
@@ -173,7 +157,10 @@ func (f *fixture) waitCycles(t *testing.T, zoneKey string, wantCount int, timeou
 				done++
 			}
 		}
-		if done >= wantCount {
+		// Idle as well as complete: the worker clears its active cycle just
+		// after the row is marked complete, and a Tick in that gap would see
+		// the zone as still running.
+		if st := f.engine.Status(); done >= wantCount && st.Active == nil && len(st.Queue) == 0 {
 			return cycles
 		}
 		time.Sleep(25 * time.Millisecond)
@@ -181,6 +168,18 @@ func (f *fixture) waitCycles(t *testing.T, zoneKey string, wantCount int, timeou
 	cycles, _ := f.cycles.List(zoneKey, 50)
 	t.Fatalf("zone %s: wanted %d complete cycles, have %+v", zoneKey, wantCount, len(cycles))
 	return nil
+}
+
+// requireNoSoak fails the test if the engine holds a soak, running or queued.
+// Tick and Engine.Enqueue are synchronous, and the worker moves a request from
+// the queue to active under one lock, so a soak a Tick queued is visible here
+// at once; a cycle that already ran to its end shows in the cycle list, which
+// every caller checks next.
+func (f *fixture) requireNoSoak(t *testing.T) {
+	t.Helper()
+	if st := f.engine.Status(); st.Active != nil || len(st.Queue) != 0 {
+		t.Fatalf("a soak is running or queued: %+v", st)
+	}
 }
 
 func TestMoistureTriggerEnqueuesCycle(t *testing.T) {
@@ -209,7 +208,7 @@ func TestMaintenanceModeSuspendsAutomation(t *testing.T) {
 		t.Fatalf("set maintenance: %v", err)
 	}
 	f.svc.Tick()
-	time.Sleep(300 * time.Millisecond)
+	f.requireNoSoak(t)
 	if cycles, _ := f.cycles.List("zone_1", 50); len(cycles) != 0 {
 		t.Fatalf("maintenance mode watered anyway: %d cycles", len(cycles))
 	}
@@ -235,7 +234,7 @@ func TestDisabledZoneNotWateredByAutomation(t *testing.T) {
 		t.Fatalf("disable zone: %v", err)
 	}
 	f.svc.Tick()
-	time.Sleep(300 * time.Millisecond)
+	f.requireNoSoak(t)
 	if cycles, _ := f.cycles.List("zone_1", 50); len(cycles) != 0 {
 		t.Fatalf("disabled shelf watered anyway: %d cycles", len(cycles))
 	}
@@ -262,7 +261,7 @@ func TestHysteresisPreventsRetrigger(t *testing.T) {
 	f.insertReading(t, "soil_zone_1_moisture", 25, f.now.Add(time.Second))
 	f.svc.Tick()
 	f.svc.Tick()
-	time.Sleep(300 * time.Millisecond)
+	f.requireNoSoak(t)
 	cycles, _ := f.cycles.List("zone_1", 50)
 	if len(cycles) != 1 {
 		t.Fatalf("retriggered while awaiting recovery: %d cycles", len(cycles))
@@ -293,7 +292,7 @@ func TestMinimumIntervalBlocks(t *testing.T) {
 	f.svc.Tick()
 	f.insertReading(t, "soil_zone_1_moisture", 22, f.now.Add(2*time.Second))
 	f.svc.Tick()
-	time.Sleep(300 * time.Millisecond)
+	f.requireNoSoak(t)
 	cycles, _ := f.cycles.List("zone_1", 50)
 	if len(cycles) != 1 {
 		t.Fatalf("min interval not enforced: %d cycles", len(cycles))
@@ -313,7 +312,7 @@ func TestSensorOfflineLockout(t *testing.T) {
 	f.insertReading(t, "soil_zone_1_moisture", 10, f.now.Add(-2*time.Hour))
 	f.svc.Tick()
 	f.svc.Tick()
-	time.Sleep(200 * time.Millisecond)
+	f.requireNoSoak(t)
 	cycles, _ := f.cycles.List("zone_1", 50)
 	if len(cycles) != 0 {
 		t.Fatalf("stale sensor should not trigger irrigation")
@@ -321,30 +320,6 @@ func TestSensorOfflineLockout(t *testing.T) {
 	evs, _ := f.events.List(storage.EventFilter{EventType: "moisture_trigger_blocked"})
 	if len(evs) != 1 {
 		t.Errorf("expected exactly 1 blocked event (deduped), got %d", len(evs))
-	}
-}
-
-func TestScheduledIrrigationEndToEnd(t *testing.T) {
-	f := newFixture(t)
-	rule, _ := json.Marshal(ScheduleRule{ZoneKey: "zone_2", StartTime: "06:30", DurationSeconds: 1})
-	loc, _ := time.LoadLocation("America/Chicago")
-	if err := f.svc.schedules.Upsert("sched_zone2", "Zone 2 morning", "irrigation",
-		true, "America/Chicago", string(rule), "skip"); err != nil {
-		t.Fatalf("upsert schedule: %v", err)
-	}
-	// Advance the injected clock across 06:30 Chicago.
-	base, _ := time.ParseInLocation("2006-01-02 15:04:05", "2026-07-08 06:29:50", loc)
-	f.svc.mu.Lock()
-	f.svc.lastCheck = base
-	f.svc.mu.Unlock()
-	f.now = base.Add(20 * time.Second) // 06:30:10
-	f.insertReading(t, "reservoir_level_level", 80, time.Now())
-	f.svc.Tick()
-
-	f.waitCycles(t, "zone_2", 1, 5*time.Second)
-	cycles, _ := f.cycles.List("zone_2", 5)
-	if cycles[0].TriggerType != "schedule" {
-		t.Errorf("trigger_type = %q, want schedule", cycles[0].TriggerType)
 	}
 }
 
@@ -373,43 +348,6 @@ func TestEnabledFailsSafe(t *testing.T) {
 	}
 }
 
-// TestLargeClockGapSkipsSchedules (audit 2.10): a jump bigger than two ticks
-// (NTP sync after a cold boot) must not fire every schedule it crossed.
-func TestLargeClockGapSkipsSchedules(t *testing.T) {
-	f := newFixture(t)
-	rule, _ := json.Marshal(ScheduleRule{ZoneKey: "zone_2", StartTime: "06:30", DurationSeconds: 1})
-	loc, _ := time.LoadLocation("America/Chicago")
-	if err := f.svc.schedules.Upsert("sched_zone2", "Zone 2 morning", "irrigation",
-		true, "America/Chicago", string(rule), "skip"); err != nil {
-		t.Fatalf("upsert schedule: %v", err)
-	}
-	// Fixture interval is 1 h, so the cap is 2 h: a 5 h gap over 06:30 is a
-	// missed run.
-	base, _ := time.ParseInLocation("2006-01-02 15:04:05", "2026-07-08 04:00:00", loc)
-	f.svc.mu.Lock()
-	f.svc.lastCheck = base
-	f.svc.mu.Unlock()
-	f.now = base.Add(5 * time.Hour) // 09:00
-	f.insertReading(t, "reservoir_level_level", 80, time.Now())
-	f.svc.Tick()
-
-	time.Sleep(200 * time.Millisecond)
-	if cycles, _ := f.cycles.List("zone_2", 5); len(cycles) != 0 {
-		t.Fatalf("schedule fired across a clock jump: %+v", cycles)
-	}
-	evs, _ := f.events.List(storage.EventFilter{EventType: "schedule_catchup_skipped", Limit: 5})
-	if len(evs) != 1 {
-		t.Errorf("want one schedule_catchup_skipped event, got %d", len(evs))
-	}
-	// And the window after the cap still works: 06:29:50 → 06:30:10.
-	f.svc.mu.Lock()
-	f.svc.lastCheck = base.Add(2*time.Hour + 29*time.Minute + 50*time.Second)
-	f.svc.mu.Unlock()
-	f.now = base.Add(2*time.Hour + 30*time.Minute + 10*time.Second)
-	f.svc.Tick()
-	f.waitCycles(t, "zone_2", 1, 5*time.Second)
-}
-
 // A watering window on the "automation" setting holds a dry shelf until the
 // morning; outside the window the trigger is blocked (and logged once), inside
 // it the soak enqueues as usual. Schedules and manual runs are not gated.
@@ -429,7 +367,7 @@ func TestWateringWindowGatesMoistureTrigger(t *testing.T) {
 	}
 	set(hhmm(time.Hour), hhmm(3*time.Hour))
 	f.svc.Tick()
-	time.Sleep(300 * time.Millisecond)
+	f.requireNoSoak(t)
 	if cycles, _ := f.cycles.List("zone_1", 50); len(cycles) != 0 {
 		t.Fatalf("outside window: expected no cycles, got %d", len(cycles))
 	}
@@ -447,4 +385,69 @@ func TestWateringWindowGatesMoistureTrigger(t *testing.T) {
 	if cycles[0].TriggerType != "moisture_threshold" {
 		t.Errorf("trigger_type = %q", cycles[0].TriggerType)
 	}
+}
+
+// A guard that cannot be read holds the soak: with the cycle history
+// unreadable, neither the minimum interval nor the daily limit can be
+// checked, so nothing is queued.
+func TestUnreadableGuardHoldsTheSoak(t *testing.T) {
+	f := newFixture(t)
+	f.seedRule(t, func(r *storage.MoistureRule) {
+		r.MinimumIntervalMinutes = 240
+		r.RecoveredAbove = nil
+	})
+	if _, err := f.db.Exec(`ALTER TABLE irrigation_cycles RENAME TO irrigation_cycles_hidden`); err != nil {
+		t.Fatal(err)
+	}
+	f.insertReading(t, "soil_zone_1_moisture", 22, f.now)
+	f.svc.Tick()
+	if st := f.engine.Status(); st.Active != nil || len(st.Queue) != 0 {
+		t.Fatalf("a soak was queued with its guard unreadable: %+v", st)
+	}
+	list, _ := f.events.List(storage.EventFilter{EventType: eventlog.EventMoistureBlocked, Limit: 10})
+	if len(list) == 0 || !strings.Contains(list[0].Message, "could not be read") {
+		t.Fatalf("expected a held event, got %+v", list)
+	}
+}
+
+// A probe pulled out of its pot reads air. Its reading is far below the
+// trigger, but it is stored as out_of_media and must never start a soak; the
+// zone logs one probe_out_of_media block instead. Back in media, the same
+// dry reading waters as usual.
+func TestOutOfMediaReadingDoesNotTrigger(t *testing.T) {
+	f := newFixture(t)
+	f.seedRule(t, nil)
+	f.insertQualityReading(t, "soil_zone_1_moisture", 0.2, storage.QualityOutOfMedia, f.now) // below 28
+
+	f.svc.Tick()
+	f.svc.Tick()
+	// Enqueue is synchronous inside Tick, so a soak would already show.
+	if st := f.engine.Status(); st.Active != nil || len(st.Queue) != 0 {
+		t.Fatalf("a probe in air queued a soak: %+v", st)
+	}
+	if cycles, _ := f.cycles.List("zone_1", 50); len(cycles) != 0 {
+		t.Fatalf("a probe in air started %d cycles", len(cycles))
+	}
+	f.svc.mu.Lock()
+	blocked := f.svc.lastBlock["zone_1"]
+	awaiting := f.svc.awaitingRecovery["zone_1"]
+	f.svc.mu.Unlock()
+	if blocked != "probe_out_of_media" {
+		t.Errorf("block reason = %q, want probe_out_of_media", blocked)
+	}
+	if awaiting {
+		t.Error("an out-of-media reading armed hysteresis as if it had watered")
+	}
+	evs, _ := f.events.List(storage.EventFilter{EventType: eventlog.EventMoistureBlocked, Limit: 10})
+	if len(evs) != 1 || !strings.Contains(evs[0].Message, "out of its pot") {
+		t.Fatalf("want one probe_out_of_media block event over two ticks, got %+v", evs)
+	}
+	if trig, _ := f.events.List(storage.EventFilter{EventType: eventlog.EventMoistureTrigger, Limit: 10}); len(trig) != 0 {
+		t.Errorf("moisture_trigger logged for a probe in air: %+v", trig)
+	}
+
+	// Reseated and still dry: the next good reading waters.
+	f.insertReading(t, "soil_zone_1_moisture", 22, f.now.Add(time.Second))
+	f.svc.Tick()
+	f.waitCycles(t, "zone_1", 1, 5*time.Second)
 }

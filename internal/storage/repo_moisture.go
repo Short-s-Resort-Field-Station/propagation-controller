@@ -3,11 +3,16 @@ package storage
 import (
 	"database/sql"
 	"errors"
-	"time"
 )
 
 // MoistureRule is one row of moisture_control_rules (spec addendum:
 // sensor-triggered irrigation).
+// What a moisture rule does when its probe stops reporting.
+const (
+	OfflineLockout = "lockout" // hold the shelf's soaks until the probe is back
+	OfflineIgnore  = "ignore"  // carry on as if nothing were wrong
+)
+
 type MoistureRule struct {
 	ID                     int64    `json:"id"`
 	ZoneID                 int64    `json:"zone_id"`
@@ -94,32 +99,4 @@ func (r *MoistureRuleRepo) Upsert(m MoistureRule) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// CountCyclesSince counts cycles for a zone with the given trigger type that
-// started after the cutoff. Used for max-cycles-per-day enforcement.
-func (r *CycleRepo) CountCyclesSince(zoneID int64, triggerType string, since time.Time) (int, error) {
-	var n int
-	err := r.db.QueryRow(
-		`SELECT COUNT(*) FROM irrigation_cycles
-		 WHERE zone_id = ? AND trigger_type = ? AND started_at >= ? AND result != 'locked_out'`,
-		zoneID, triggerType, since.UTC()).Scan(&n)
-	return n, err
-}
-
-// LastWateredForZone returns the most recent cycle that actually moved water
-// (anything but locked_out). Used for minimum-interval enforcement.
-func (r *CycleRepo) LastWateredForZone(zoneID int64) (*Cycle, error) {
-	c, err := scanCycle(r.db.QueryRow(
-		`SELECT `+cycleColumns+` FROM irrigation_cycles c
-		 JOIN irrigation_zones z ON z.id = c.zone_id
-		 WHERE c.zone_id = ? AND c.result != 'locked_out'
-		 ORDER BY c.started_at DESC, c.id DESC LIMIT 1`, zoneID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &c, nil
 }

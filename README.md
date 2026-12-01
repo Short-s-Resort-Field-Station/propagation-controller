@@ -88,7 +88,7 @@ not open.
   the software; and an independent **watchdog process** restarts a dead
   daemon or, failing that, seizes the relay port and forces the safe state.
 - **The record** — every relay click, sensor poll, watering cycle, sign-in,
-  and safety event is written down. Raw readings keep 30 days; hourly
+  and safety event is written down. Raw readings keep 180 days; hourly
   aggregates keep forever. Live changes stream to both surfaces in under a
   second.
 - **Simulation** — the entire unit runs without hardware (`make run-sim`),
@@ -107,7 +107,7 @@ not open.
 | 6 | **Circulation fans** (5 V via 12→5 V buck) | Air across the canopy | Relay 4 (silkscreen 3) | Single speed, ganged as one circuit, one honest toggle. |
 | 7 | **Waveshare 5″ touchscreen** (800×480) | The rack face | HDMI + USB HID | No drivers. UI drawn on an 880×528 canvas, scaled exactly. |
 | 8 | **Xiusiyt RS485-WE-1800-BT cable** | The sensor party line | USB · `/dev/ttyUSB*` | Genuine FT232RQ + SP485EN, auto TX-direction, Tx/Rx lamps. Jumper Term1↔Term2 for 120 Ω termination. |
-| 9 | **RS485 soil probes** (moisture · temp · EC) | Per-shelf ground truth | Modbus RTU, 4800 8N1 | ZTS-3000, IP68, 12 V. Ship at address 1 — commission **one at a time** and re-address. Register map verified at the bench (no pH channel). |
+| 9 | **RS485 soil probes** (moisture · temp · EC) | Per-shelf ground truth | Modbus RTU, 9600 8N1 | ZTS-3000, IP68, 12 V. Ship at address 1 and 4800 baud — commission **one at a time**, re-address, and set to 9600 to match the bus. Register map verified at the bench (no pH channel). |
 | 10 | **Submersible level transmitter** (SS304) | Reservoir eyes | Modbus RTU | Hydrostatic; reports water column — calibrated empty/full to percent. |
 | 11 | **7-gallon jug** (26.5 L) | The reservoir | — | Days-remaining estimated until pump flow is calibrated. |
 | 12 | 12 V supply, common ground, flyback diodes | Housekeeping | — | Sensor power from the 12 V rail — *never* the RS485 cable's 5 V pin. One ground for rail and bus. |
@@ -125,7 +125,7 @@ propagationd ──── one static Go binary, SQLite, both UIs embedded
  ├─ lighting service    photoperiod · overrides · restore-after-reboot
  ├─ automation          moisture rules & schedules — they only ever enqueue
  ├─ sensor service      generic JSON-configured Modbus driver · hot reload
- ├─ retention           hourly aggregates forever · raw pruned at 30 days
+ ├─ retention           hourly aggregates forever · raw pruned at 180 days
  ├─ auth                bcrypt · sessions · Steward / Grower / Viewer
  └─ event stream        SSE push to every open surface
 
@@ -133,16 +133,23 @@ propagation-watchdog ── separate binary; restarts the daemon, or stops it,
                         takes the relay port, and forces pump & valves off
 ```
 
+Optional features run beside it as **add-ons**: separate programs with their
+own repository, release, database and service. The shelf cameras are the
+first. The controller forwards an add-on's URL prefix to it, takes its event
+log entries and phone notifications, and shows its dashboard tab, and is
+complete without any of them. The contract is
+[`docs/ADDONS.md`](docs/ADDONS.md).
+
 Two rules bind everything: **nothing touches hardware except the device
 manager**, and **nothing turns on without the safety supervisor's leave.**
-The test suite (12 packages) includes a proof that two shelves can never
+The test suite includes a proof that two shelves can never
 flood at once and a rehearsal of the watchdog's full escalation ladder.
 
 ## Running It
 
 ```sh
 make run-sim     # the whole unit, simulated — http://localhost:8080
-make test        # all 12 packages
+make test        # every package
 make web         # rebuild the two surfaces and embed them
 make linux       # both static x86-64 binaries for the Piconium → bin/
 ```
@@ -161,6 +168,7 @@ accepted from the unit's own network), and the rack is yours.
 | [`docs/HANDOFF.md`](docs/HANDOFF.md) | The complete working record: decisions, sharp edges, bench checklist |
 | [`docs/SENSORS.md`](docs/SENSORS.md) | The soil probe, reverse-engineered: verified register map, wiring, multi-probe addressing |
 | [`docs/BRINGUP.md`](docs/BRINGUP.md) | Hardware install playbook for the on-device session — sequence, gates, gotchas |
+| [`docs/ADDONS.md`](docs/ADDONS.md) | How optional features (the shelf cameras first) plug in: proxy, identity, event door, tab, updater |
 
 ## Station Log
 

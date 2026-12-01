@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand"
+	"propagation-controller/internal/devices/health"
 	"sync"
 	"time"
 )
@@ -123,12 +124,12 @@ func (m *MockBus) Scan(ctx context.Context, start, end uint8) ([]uint8, error) {
 	return found, nil
 }
 
-func (m *MockBus) Health(ctx context.Context) Health {
+func (m *MockBus) Health(ctx context.Context) health.Health {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	status := "simulated"
 	if !m.opened || m.failing {
 		status = "offline"
 	}
-	return Health{Status: status, LastSeen: time.Now(), Info: map[string]string{"driver": "mock"}}
+	return health.Health{Status: status, LastSeen: time.Now(), Info: map[string]string{"driver": "mock"}}
 }

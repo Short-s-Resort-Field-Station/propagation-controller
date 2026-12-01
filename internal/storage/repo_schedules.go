@@ -35,8 +35,9 @@ func (r *ScheduleRepo) GetByKey(key string) (*ScheduleRow, error) {
 	return &s, nil
 }
 
-func (r *ScheduleRepo) Upsert(key, name, scheduleType string, enabled bool,
-	timezone, ruleJSON, missedRunPolicy string) error {
+// Upsert writes a schedule keyed by s.ScheduleKey, creating or replacing it.
+// s.ID is ignored.
+func (r *ScheduleRepo) Upsert(s ScheduleRow) error {
 	_, err := r.db.Exec(
 		`INSERT INTO schedules (schedule_key, name, type, enabled, timezone, rule_json, missed_run_policy)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -44,7 +45,7 @@ func (r *ScheduleRepo) Upsert(key, name, scheduleType string, enabled bool,
 		   name = excluded.name, type = excluded.type, enabled = excluded.enabled,
 		   timezone = excluded.timezone, rule_json = excluded.rule_json,
 		   missed_run_policy = excluded.missed_run_policy, updated_at = CURRENT_TIMESTAMP`,
-		key, name, scheduleType, enabled, timezone, ruleJSON, missedRunPolicy,
+		s.ScheduleKey, s.Name, s.Type, s.Enabled, s.Timezone, s.RuleJSON, s.MissedRunPolicy,
 	)
 	return err
 }

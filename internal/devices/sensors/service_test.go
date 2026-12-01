@@ -9,7 +9,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"propagation-controller/internal/devices/modbus"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -28,8 +28,8 @@ func newTestService(t *testing.T) (*Service, *modbus.MockBus, *storage.ReadingRe
 	readings := storage.NewReadingRepo(db)
 	devices := storage.NewDeviceRepo(db)
 	events := storage.NewEventRepo(db)
-	eventLog := logging.NewEventLogger(zerolog.Nop(), events)
-	svc := NewService(bus, readings, devices, eventLog, zerolog.Nop(), true)
+	eventLog := eventlog.New(zerolog.Nop(), events, nil)
+	svc := NewService(Deps{Bus: bus, Readings: readings, Devices: devices, Events: eventLog, Log: zerolog.Nop(), Simulation: true})
 	return svc, bus, readings, devices, events
 }
 
@@ -122,7 +122,7 @@ func TestOfflineDetectionAndRecovery(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	svc.Start(ctx)
-	if err := svc.UpdateConfig("soil_zone_1", cfg); err != nil {
+	if err := svc.UpdateConfig("soil_zone_1", cfg, "test"); err != nil {
 		t.Fatalf("update config: %v", err)
 	}
 	_ = dev
@@ -157,4 +157,87 @@ func waitForStatus(t *testing.T, devices *storage.DeviceRepo, key, want string, 
 	}
 	dev, _ := devices.GetByKey(key)
 	t.Fatalf("device %s never reached status %q (currently %q)", key, want, dev.Status)
+}
+
+// TestFlagOutOfMedia covers the probe-in-air rule: a moisture channel under
+// storage.OutOfMediaBelow marks the whole poll out_of_media; once the probe
+// reads media again its readings stay set aside for reseatSettle, then count.
+func TestFlagOutOfMedia(t *testing.T) {
+	cases := []struct {
+		name string
+		// poller state before the poll
+		inAir       bool
+		settleUntil time.Time
+		moisture    float64
+
+		wantFlagged bool
+		wantInAir   bool
+		wantSettle  bool   // settleUntil is still in the future after the poll
+		wantEvent   string // event logged by this poll, "" for none
+	}{
+		{name: "probe in air", moisture: 0.3,
+			wantFlagged: true, wantInAir: true, wantEvent: "probe_out_of_media"},
+		{name: "reseated within settle time", inAir: true, moisture: 31,
+			wantFlagged: true, wantInAir: false, wantSettle: true, wantEvent: "probe_reseated"},
+		{name: "settled probe", settleUntil: time.Now().Add(-time.Second), moisture: 31,
+			wantFlagged: false, wantInAir: false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			svc, _, _, _, events := newTestService(t)
+			p := &poller{inAir: c.inAir, settleUntil: c.settleUntil}
+			readings := []Reading{
+				{SensorKey: "soil_zone_1_moisture", Name: "moisture", Value: c.moisture, Quality: "good"},
+				{SensorKey: "soil_zone_1_temperature", Name: "temperature", Value: 21, Quality: "good"},
+			}
+
+			svc.flagOutOfMedia("soil_zone_1", p, readings)
+
+			for _, rd := range readings {
+				flagged := rd.Quality == storage.QualityOutOfMedia
+				if flagged != c.wantFlagged {
+					t.Errorf("%s quality = %q, want flagged=%v", rd.Name, rd.Quality, c.wantFlagged)
+				}
+			}
+			p.mu.Lock()
+			inAir, settling := p.inAir, time.Now().Before(p.settleUntil)
+			p.mu.Unlock()
+			if inAir != c.wantInAir {
+				t.Errorf("inAir = %v, want %v", inAir, c.wantInAir)
+			}
+			if settling != c.wantSettle {
+				t.Errorf("settling = %v, want %v", settling, c.wantSettle)
+			}
+
+			logged, err := events.List(storage.EventFilter{Limit: 50})
+			if err != nil {
+				t.Fatalf("list events: %v", err)
+			}
+			var got []string
+			for _, e := range logged {
+				if e.EventType == "probe_out_of_media" || e.EventType == "probe_reseated" {
+					got = append(got, e.EventType)
+				}
+			}
+			switch {
+			case c.wantEvent == "" && len(got) != 0:
+				t.Errorf("events %v, want none", got)
+			case c.wantEvent != "" && (len(got) != 1 || got[0] != c.wantEvent):
+				t.Errorf("events %v, want one %q", got, c.wantEvent)
+			}
+		})
+	}
+}
+
+// A second poll in air must not log probe_out_of_media again.
+func TestFlagOutOfMediaLogsOncePerPull(t *testing.T) {
+	svc, _, _, _, events := newTestService(t)
+	p := &poller{}
+	for i := 0; i < 3; i++ {
+		svc.flagOutOfMedia("soil_zone_1", p, []Reading{{Name: "moisture", Value: 0, Quality: "good"}})
+	}
+	logged, _ := events.List(storage.EventFilter{EventType: "probe_out_of_media", Limit: 10})
+	if len(logged) != 1 {
+		t.Errorf("probe_out_of_media logged %d times for one pull, want 1", len(logged))
+	}
 }

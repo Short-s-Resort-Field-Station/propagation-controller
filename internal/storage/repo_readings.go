@@ -16,8 +16,7 @@ type StoredReading struct {
 }
 
 // QualityOutOfMedia marks readings taken while a soil probe was pulled out of
-// its pot (Austin, 2026-11-11: a probe in air reads ~0 % and wrecks the
-// averages). Such rows are kept in the raw table for the record but are left
+// its pot (a probe in air reads ~0 % and would wreck the averages). Such rows are kept in the raw table for the record but are left
 // out of the hourly aggregates, the bucketed chart series and the watering
 // automation. OutOfMediaBelow is the moisture reading (probe %) under which
 // a probe is taken to be in air — media on this rack never reads that low.
@@ -117,7 +116,7 @@ func (r *ReadingRepo) List(sensorKey string, from, to *time.Time, limit int) ([]
 
 // Bucketed summarises raw readings into fixed-width buckets (min / avg / max
 // / count) — the sub-hour resolution the dashboard's 24-hour timeline wants
-// (Austin, 2026-11-11: detailed charts with peaks and lows). It reuses the
+// (peaks and lows, not just hourly means). It reuses the
 // hourly aggregate's shape so the client reads one format; HourStart is the
 // bucket start. Bucket boundaries are aligned to UTC multiples of the width.
 func (r *ReadingRepo) Bucketed(sensorKey string, from, to time.Time, bucket time.Duration) ([]HourlyAggregate, error) {
@@ -171,63 +170,12 @@ func (r *ReadingRepo) Bucketed(sensorKey string, from, to time.Time, bucket time
 	return out, rows.Err()
 }
 
-// FlagOutOfMediaHistory retro-marks stored readings taken while a probe was
-// in air: every "<device>_moisture" row under OutOfMediaBelow, plus the same
-// probe's other channels (EC, temperature) across each such stretch and for
-// settle afterwards. Idempotent; returns the rows newly flagged.
-func (r *ReadingRepo) FlagOutOfMediaHistory(settle time.Duration) (int64, error) {
-	rows, err := r.db.Query(
-		`SELECT sensor_key, read_at FROM sensor_readings
-		 WHERE sensor_key LIKE '%\_moisture' ESCAPE '\' AND value < ? AND quality != ?
-		 ORDER BY sensor_key, read_at`, OutOfMediaBelow, QualityOutOfMedia)
+// DeleteRawBefore prunes raw readings older than the cutoff (spec §14.1).
+func (r *ReadingRepo) DeleteRawBefore(cutoff time.Time) (int64, error) {
+	res, err := r.db.Exec(`DELETE FROM sensor_readings WHERE read_at < ?`, cutoff.UTC())
 	if err != nil {
 		return 0, err
 	}
-	type span struct {
-		prefix   string
-		from, to time.Time
-	}
-	var spans []span
-	for rows.Next() {
-		var key string
-		var at time.Time
-		if err := rows.Scan(&key, &at); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		prefix := key[:len(key)-len("moisture")]
-		if n := len(spans); n > 0 && spans[n-1].prefix == prefix && at.Sub(spans[n-1].to) <= settle+time.Minute {
-			spans[n-1].to = at.Add(settle)
-			continue
-		}
-		spans = append(spans, span{prefix, at.Add(-2 * time.Second), at.Add(settle)})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return 0, err
-	}
-	var total int64
-	for _, sp := range spans {
-		res, err := r.db.Exec(
-			`UPDATE sensor_readings SET quality = ?
-			 WHERE sensor_key LIKE ? ESCAPE '\' AND read_at >= ? AND read_at <= ? AND quality != ?`,
-			QualityOutOfMedia, escapeLike(sp.prefix)+"%", sp.from.UTC(), sp.to.Add(2*time.Second).UTC(), QualityOutOfMedia)
-		if err != nil {
-			return total, err
-		}
-		n, _ := res.RowsAffected()
-		total += n
-	}
-	return total, nil
-}
-
-func escapeLike(s string) string {
-	out := make([]byte, 0, len(s)+4)
-	for i := 0; i < len(s); i++ {
-		if s[i] == '_' || s[i] == '%' || s[i] == '\\' {
-			out = append(out, '\\')
-		}
-		out = append(out, s[i])
-	}
-	return string(out)
+	n, _ := res.RowsAffected()
+	return n, nil
 }

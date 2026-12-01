@@ -2,24 +2,16 @@ package api
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
-	"time"
+	"sort"
 
+	"propagation-controller/internal/automation"
 	"propagation-controller/internal/safety"
 )
 
-type wateringWindow struct {
-	Start string `json:"start"`
-	End   string `json:"end"`
-}
-
-type automationSetting struct {
-	Enabled        bool            `json:"enabled"`
-	WateringWindow *wateringWindow `json:"watering_window,omitempty"`
-}
-
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
-	all, err := s.settingsRepo.All()
+	all, err := s.Settings.All()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -31,12 +23,20 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"settings": out})
 }
 
-// handlePutSettings accepts a partial map of settings. The "safety" key is
-// validated and hot-applied to the running supervisor; other keys are stored
-// as-is for their owning modules.
+// handlePutSettings accepts a partial map of settings keys. Each key in the
+// body replaces that key, except:
+//
+//   - "safety" is validated and hot-applied to the running supervisor, which
+//     stores it.
+//   - "maintenance" and "automation" are validated, stored and logged by
+//     the automation package (automation merges into the stored value:
+//     fields left out keep their current value).
+//
+// A key that fails validation stops the request with 400; keys before it in
+// sorted order are already stored.
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 	var body map[string]json.RawMessage
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := readJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
@@ -44,111 +44,53 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "no settings provided")
 		return
 	}
-	for key, raw := range body {
-		if key == "safety" {
-			var cfg safety.Config
-			if err := json.Unmarshal(raw, &cfg); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid safety config: "+err.Error())
-				return
+	// Keys apply in a fixed (sorted) order, so which ones are already stored
+	// when a later one is refused does not depend on map order.
+	keys := make([]string, 0, len(body))
+	for key := range body {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		raw := body[key]
+		var status int
+		var err error
+		switch key {
+		case "safety":
+			status, err = s.putSafetySetting(raw)
+		case "maintenance":
+			if err = automation.SaveMaintenance(s.Settings, s.EventLog, raw, eventActor(r)); err != nil {
+				status = refusalStatus(err)
 			}
-			if err := s.safety.UpdateConfig(cfg); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid safety config: "+err.Error())
-				return
+		case "automation":
+			if err = automation.SaveSetting(s.Settings, s.EventLog, raw, eventActor(r)); err != nil {
+				status = refusalStatus(err)
 			}
-			continue
+		default:
+			if err = s.Settings.Set(key, string(raw)); err != nil {
+				status = http.StatusInternalServerError
+			}
 		}
-		if key == "maintenance" {
-			// Validate shape and log the transition so the event log records
-			// who suspended/resumed automation. Storage is the source of truth
-			// the automation loop reads each tick (Service.MaintenanceActive).
-			var v struct {
-				Active bool `json:"active"`
-			}
-			if err := json.Unmarshal(raw, &v); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid maintenance config: "+err.Error())
-				return
-			}
-			prev := false
-			if cur, ok, _ := s.settingsRepo.Get("maintenance"); ok {
-				var pv struct {
-					Active bool `json:"active"`
-				}
-				_ = json.Unmarshal([]byte(cur), &pv)
-				prev = pv.Active
-			}
-			if err := s.settingsRepo.Set(key, string(raw)); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if v.Active != prev {
-				if v.Active {
-					s.eventLog.Warn("maintenance_entered",
-						"maintenance mode ON — irrigation automation suspended; lighting unaffected", "api", nil)
-				} else {
-					s.eventLog.Info("maintenance_exited",
-						"maintenance mode OFF — irrigation automation resumed", "api", nil)
-				}
-			}
-			continue
-		}
-		if key == "automation" {
-			// Same shape check as maintenance: a typo'd value must not be
-			// stored, because the automation loop reads this key every tick
-			// and treats anything unreadable as disabled (audit 2.9).
-			// watering_window (optional) gates moisture-triggered soaks to a
-			// local-time window, e.g. {"start":"07:45","end":"11:00"}. The
-			// dashboard toggle only sends {"enabled": ...}, so an omitted
-			// window keeps the stored one; send {"start":"","end":""} to clear.
-			var v automationSetting
-			if err := json.Unmarshal(raw, &v); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid automation config: "+err.Error())
-				return
-			}
-			if v.WateringWindow != nil && v.WateringWindow.Start == "" && v.WateringWindow.End == "" {
-				v.WateringWindow = &wateringWindow{} // explicit clear
-			} else if v.WateringWindow != nil {
-				for _, t := range []string{v.WateringWindow.Start, v.WateringWindow.End} {
-					if _, err := time.Parse("15:04", t); err != nil {
-						writeError(w, http.StatusBadRequest, "invalid automation config: watering_window times must be HH:MM (24h)")
-						return
-					}
-				}
-				if v.WateringWindow.Start == v.WateringWindow.End {
-					writeError(w, http.StatusBadRequest, "invalid automation config: watering_window start and end must differ")
-					return
-				}
-			}
-			prev := false
-			if cur, ok, _ := s.settingsRepo.Get("automation"); ok {
-				var pv automationSetting
-				_ = json.Unmarshal([]byte(cur), &pv)
-				prev = pv.Enabled
-				if v.WateringWindow == nil {
-					v.WateringWindow = pv.WateringWindow
-				}
-			}
-			if v.WateringWindow != nil && v.WateringWindow.Start == "" {
-				v.WateringWindow = nil // cleared
-			}
-			body, _ := json.Marshal(v)
-			if err := s.settingsRepo.Set(key, string(body)); err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if v.Enabled != prev {
-				if v.Enabled {
-					s.eventLog.Info("automation_enabled", "irrigation automation enabled", "api", nil)
-				} else {
-					s.eventLog.Warn("automation_disabled", "irrigation automation disabled", "api", nil)
-				}
-			}
-			continue
-		}
-		if err := s.settingsRepo.Set(key, string(raw)); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+		if err != nil {
+			writeError(w, status, err.Error())
 			return
 		}
 	}
-	s.eventLog.Info("settings_updated", "settings updated", "api", nil)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	s.EventLog.Info("settings_updated", "settings updated", eventActor(r), nil)
+	s.handleGetSettings(w, r) // every setting as stored, like GET
+}
+
+func badSetting(key string, err error) (int, error) {
+	return http.StatusBadRequest, fmt.Errorf("invalid %s config: %w", key, err)
+}
+
+func (s *Server) putSafetySetting(raw json.RawMessage) (int, error) {
+	var cfg safety.Config
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return badSetting("safety", err)
+	}
+	if err := s.Safety.UpdateConfig(cfg); err != nil {
+		return badSetting("safety", err)
+	}
+	return 0, nil
 }

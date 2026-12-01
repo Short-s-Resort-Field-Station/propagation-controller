@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/rs/zerolog"
 
 	"propagation-controller/internal/bus"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -62,9 +64,45 @@ func (f *fakeSender) wait(t *testing.T, n int) {
 	t.Fatalf("expected %d pushes", n)
 }
 
+// count reports how many pushes have gone out so far.
+func (f *fakeSender) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.sent)
+}
+
+// waitTitle polls until a push with this title has gone out.
+func (f *fakeSender) waitTitle(t *testing.T, title string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		for _, m := range f.sent {
+			if m.Title == title {
+				f.mu.Unlock()
+				return
+			}
+		}
+		f.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("no push titled %q", title)
+}
+
+// sentinel publishes a watering event for a shelf no test uses and waits
+// for it to reach a device. The hub goroutine handles events in order, so
+// once the sentinel is out every event published before it has been
+// translated, deduped and handed to Deliver: a "must not be sent" check
+// made after this is not racing the hub.
+func sentinel(t *testing.T, hub *bus.Hub, fs *fakeSender) {
+	t.Helper()
+	hub.Publish("system_event", ev("irrigation_cycle_started", "sentinel", map[string]any{"zone": "zone_99"}))
+	fs.waitTitle(t, "Shelf 99 watering")
+}
+
 func newSvc(t *testing.T, repo *storage.PushRepo, fs *fakeSender) (*Service, *bus.Hub) {
 	hub := bus.New()
-	s := New(Keys{PublicKey: "pub", PrivateKey: "priv"}, repo, hub, nil, nil, nil, zerolog.Nop())
+	s := New(Deps{Keys: Keys{PublicKey: "pub", PrivateKey: "priv"}, Subs: repo, Hub: hub, Zones: nil, Rules: nil, Readings: nil, Maintenance: nil, Log: zerolog.Nop()})
 	s.sendFn = fs.fn
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -72,8 +110,8 @@ func newSvc(t *testing.T, repo *storage.PushRepo, fs *fakeSender) (*Service, *bu
 	return s, hub
 }
 
-func ev(kind, msg string, details map[string]any) map[string]any {
-	return map[string]any{"event_type": kind, "message": msg, "details": details, "actor": "system"}
+func ev(kind, msg string, details map[string]any) eventlog.SystemEvent {
+	return eventlog.SystemEvent{EventType: kind, Message: msg, Details: details, Actor: "system"}
 }
 
 func TestKeysPersistAcrossRestarts(t *testing.T) {
@@ -89,7 +127,7 @@ func TestKeysPersistAcrossRestarts(t *testing.T) {
 }
 
 func TestTranslateCategories(t *testing.T) {
-	s := New(Keys{}, nil, nil, nil, nil, nil, zerolog.Nop())
+	s := New(Deps{Keys: Keys{}, Subs: nil, Hub: nil, Zones: nil, Rules: nil, Readings: nil, Maintenance: nil, Log: zerolog.Nop()})
 	s.names["zone_2"] = zoneInfo{N: "2", Species: "Buttonbush · Inland Sea Oats"}
 	cases := []struct {
 		kind    string
@@ -137,23 +175,26 @@ func TestPrefsGateDelivery(t *testing.T) {
 	_ = repo.Upsert(storage.PushSubscription{Username: "c", Endpoint: "https://p/3", P256dh: "k", Auth: "a", PrefsJSON: `{}`}) // defaults
 
 	hub.Publish("system_event", ev("irrigation_cycle_started", "x", map[string]any{"zone": "zone_1"}))
+	// One Deliver walks the devices in order on one goroutine, so once two
+	// pushes are out a wrong recipient (device 2) would already show.
 	fs.wait(t, 2)
-	time.Sleep(50 * time.Millisecond)
 	fs.mu.Lock()
-	got := append([]string{}, fs.to...)
+	got := append([]string{}, fs.to[:2]...)
 	fs.mu.Unlock()
-	if len(got) != 2 || got[0] != "https://p/1" || got[1] != "https://p/3" {
+	if got[0] != "https://p/1" || got[1] != "https://p/3" {
 		t.Errorf("watering went to %v, want devices 1 and 3", got)
 	}
 	// faults are opt-in: the default device must not get them
 	hub.Publish("system_event", ev("device_status_change", "x", map[string]any{"device_key": "d", "status": "offline"}))
-	time.Sleep(100 * time.Millisecond)
+	sentinel(t, hub, fs) // two more pushes: devices 1 and 3
+	fs.wait(t, 4)
 	fs.mu.Lock()
-	n := len(fs.sent)
-	fs.mu.Unlock()
-	if n != 2 {
-		t.Errorf("faults reached %d devices with defaults, want none", n-2)
+	for _, m := range fs.sent {
+		if m.Category == CatFaults {
+			t.Errorf("a fault push went out with default prefs: %+v", m)
+		}
 	}
+	fs.mu.Unlock()
 }
 
 func TestGoneSubscriptionIsRemoved(t *testing.T) {
@@ -164,10 +205,18 @@ func TestGoneSubscriptionIsRemoved(t *testing.T) {
 	_ = repo.Upsert(storage.PushSubscription{Username: "a", Endpoint: "https://p/ok", P256dh: "k", Auth: "a", PrefsJSON: `{}`})
 	hub.Publish("system_event", ev("safety_lockout", "low", map[string]any{"lockout": "reservoir_low"}))
 	fs.wait(t, 2)
-	time.Sleep(50 * time.Millisecond)
-	subs, _ := repo.List()
+	// The repo writes follow each send on the delivery goroutine: poll them.
+	var subs []storage.PushSubscription
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		subs, _ = repo.List()
+		if len(subs) == 1 && subs[0].LastOKAt != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if len(subs) != 1 || subs[0].Endpoint != "https://p/ok" {
-		t.Errorf("after a 410, subscriptions = %+v", subs)
+		t.Fatalf("after a 410, subscriptions = %+v", subs)
 	}
 	if subs[0].LastOKAt == nil {
 		t.Error("successful push did not mark last_ok_at")
@@ -182,10 +231,17 @@ func TestFlappingIsDeduped(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		hub.Publish("system_event", ev("safety_lockout", "low", map[string]any{"lockout": "reservoir_low"}))
 	}
-	fs.wait(t, 1)
-	time.Sleep(100 * time.Millisecond)
+	// Dedupe runs on the hub goroutine before any send starts, so once the
+	// sentinel is out the three repeats were already dropped or not.
+	sentinel(t, hub, fs)
+	fs.wait(t, 2)
 	fs.mu.Lock()
-	n := len(fs.sent)
+	n := 0
+	for _, m := range fs.sent {
+		if m.Title == "Reservoir empty" {
+			n++
+		}
+	}
 	fs.mu.Unlock()
 	if n != 1 {
 		t.Errorf("sent %d for one flapping condition, want 1", n)
@@ -261,30 +317,42 @@ func TestDryWatcherQuietInMaintenance(t *testing.T) {
 	_ = repo.Upsert(storage.PushSubscription{Username: "a", Endpoint: "https://p/1", P256dh: "k", Auth: "a", PrefsJSON: `{}`})
 	fs := &fakeSender{}
 	rd := &fakeReadings{v: map[string]float64{"s1": 30}}
-	hub := bus.New()
-	s := New(Keys{}, repo, hub, nil, fakeRules{[]storage.MoistureRule{{ZoneKey: "zone_1", SensorKey: "s1", TriggerBelow: 25}}}, rd, zerolog.Nop())
+	s := New(Deps{Keys: Keys{}, Subs: repo, Hub: bus.New(), Zones: nil, Rules: fakeRules{[]storage.MoistureRule{{ZoneKey: "zone_1", SensorKey: "s1", TriggerBelow: 25}}}, Readings: rd, Maintenance: nil, Log: zerolog.Nop()})
 	s.sendFn = fs.fn
-	s.tick = 20 * time.Millisecond
-	maint := true
-	s.Maintenance = func() bool { return maint }
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s.Start(ctx)
-	time.Sleep(50 * time.Millisecond) // first tick swallowed, in band anyway
-	rd.set("s1", 10)                  // probe pulled into a dry test pot
-	time.Sleep(100 * time.Millisecond)
-	fs.mu.Lock()
-	n := len(fs.sent)
-	fs.mu.Unlock()
-	if n != 0 {
+	var maint atomic.Bool
+	maint.Store(true)
+	s.maintenance = maint.Load
+	ctx := context.Background()
+
+	// The test drives the dry watcher's ticks itself instead of starting
+	// the ticker, so "nothing was sent" means a known number of ticks ran.
+	s.dryTick(ctx)   // first tick only records where each shelf stands
+	rd.set("s1", 10) // probe pulled into a dry test pot
+	for i := 0; i < 3; i++ {
+		s.dryTick(ctx)
+	}
+	// In maintenance the tick returns before Deliver, so nothing can be
+	// in flight on a send goroutine either.
+	if n := fs.count(); n != 0 {
 		t.Fatalf("pushed %d dry alerts during maintenance, want 0", n)
 	}
+	s.mu.Lock()
+	flagged := s.dryFlag["zone_1"]
+	_, delivered := s.lastSent["dry-zone_1"]
+	s.mu.Unlock()
+	if flagged || delivered {
+		t.Fatalf("maintenance tick touched dry state: flagged=%v delivered=%v", flagged, delivered)
+	}
+
 	// Back in its pot and maintenance off: a real drop must still page.
 	rd.set("s1", 30)
-	time.Sleep(60 * time.Millisecond)
-	maint = false
+	maint.Store(false)
+	s.dryTick(ctx)
 	rd.set("s1", 10)
+	s.dryTick(ctx)
 	fs.wait(t, 1)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
 	if fs.sent[0].Category != CatDry || fs.sent[0].Title != "Shelf 1 dry" {
 		t.Errorf("got %+v", fs.sent[0])
 	}

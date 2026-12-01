@@ -1,10 +1,14 @@
-// Adapter tests — the UI is a pure function of what these builders return,
-// so the audit's truthfulness findings (3.2, 3.4, 3.8, 3.9, 3.11) pin here.
+// Adapter tests: the UI is a pure function of what these builders return, so
+// the rules about what the screens may claim are pinned here.
 import { describe, it, expect } from 'vitest';
 import {
-  buildShelves, buildReservoir, buildMaintenance, buildRackStatus, buildLockouts,
-  shelfNumber, siblingKey,
+  buildShelves, buildReservoir, buildRackStatus, buildLockouts,
+  buildRackLighting, shelfNumber, siblingKey,
+  buildSpeciesCatalog, buildReservoirCutoff, RESERVOIR_CUTOFF_DEFAULT, buildLog,
 } from './adapter.js';
+import { buildAlerts, pruneAcks } from './alerts.js';
+import { buildMaintenance, buildStoredReservoirCutoff } from './storedSettings.js';
+import { SHELF } from '../common/status.js';
 
 const NOW = Date.now();
 const iso = (agoMs) => new Date(NOW - agoMs).toISOString();
@@ -12,7 +16,7 @@ const iso = (agoMs) => new Date(NOW - agoMs).toISOString();
 function zone(over = {}) {
   return {
     zone_key: 'zone_2', name: 'Shelf 2', enabled: true, soil_sensor_key: 'soil_zone_2_moisture',
-    config: { species: 'Bald Cypress', species_latin: 'Taxodium distichum', species_category: 'riparian' },
+    config: { species_list: [{ name: 'Bald Cypress', latin: 'Taxodium distichum' }], species_category: 'riparian' },
     latest: { moisture: 0.0, read_at: iso(10e3) },
     ...over,
   };
@@ -29,7 +33,7 @@ function inputs({ zones = [zone()], engine = {}, sensors = [], rules = {}, maint
   };
 }
 
-describe('shelf keys (3.8)', () => {
+describe('shelf keys', () => {
   it('derives the shelf number from zone_key, not the array index', () => {
     expect(shelfNumber('zone_7', 0)).toBe('07');
     expect(shelfNumber('zone_12', 0)).toBe('12');
@@ -99,14 +103,13 @@ describe('buildShelves status', () => {
     expect(withRule.lo).toBe(55);
     expect(withRule.hi).toBe(70);
   });
-  it('surfaces the manual lighting override', () => {
-    const [s] = buildShelves(inputs({ lighting: { relay_state: 'on', override: { mode: 'on', until: iso(-3600e3), actor: 'manual_web' } } }));
-    expect(s.light).toBe(true);
-    expect(s.lightOverride.mode).toBe('on');
+  it('keeps rack-wide lights and fans off the shelves', () => {
+    const [s] = buildShelves(inputs());
+    for (const k of ['light', 'lightOverride', 'fan', 'on', 'off']) expect(s).not.toHaveProperty(k);
   });
 });
 
-describe('buildRackStatus / lockouts (3.11)', () => {
+describe('buildRackStatus / lockouts', () => {
   const health = { status: 'ok' };
   it('is Locked Out when the safety supervisor holds a lockout', () => {
     const safety = { emergency_stop: { active: false }, lockouts: [{ key: 'pump_max_runtime', reason: 'x' }] };
@@ -123,14 +126,14 @@ describe('buildRackStatus / lockouts (3.11)', () => {
   });
 });
 
-describe('buildReservoir (3.9)', () => {
+describe('buildReservoir', () => {
   const resv = (m) => ({ sensors: [{ type: 'reservoir_sensor', measurements: m }] });
   it('reads a fresh level measurement', () => {
     const r = buildReservoir(resv([
       { sensor_key: 'reservoir_level_temperature', name: 'temperature', value: 21, read_at: iso(5e3) },
       { sensor_key: 'reservoir_level_level', name: 'level', value: 52.4, read_at: iso(5e3) },
     ]), NOW);
-    expect(r).toEqual({ pct: 52, online: true, readAt: expect.stringMatching(/^\d\d:\d\d$/) });
+    expect(r).toEqual({ pct: 52, online: true });
   });
   it('a stale level reading is offline', () => {
     const r = buildReservoir(resv([{ name: 'level', value: 52, read_at: iso(6 * 60e3) }]), NOW);
@@ -140,7 +143,7 @@ describe('buildReservoir (3.9)', () => {
   it('no read_at, null value, or no reservoir device → offline', () => {
     expect(buildReservoir(resv([{ name: 'level', value: 52 }]), NOW).online).toBe(false);
     expect(buildReservoir(resv([{ name: 'level', value: null, read_at: iso(1e3) }]), NOW).online).toBe(false);
-    expect(buildReservoir({ sensors: [] }, NOW)).toEqual({ pct: 0, online: false, readAt: '—' });
+    expect(buildReservoir({ sensors: [] }, NOW)).toEqual({ pct: 0, online: false });
     expect(buildReservoir({}, NOW).online).toBe(false);
   });
   it('ignores non-level measurements on the device', () => {
@@ -162,7 +165,7 @@ describe('buildMaintenance', () => {
   });
 });
 
-describe('queue + purge (2026-11-13)', () => {
+describe('queue + purge', () => {
   it('a shelf waiting in the engine queue reads Queued, with kind and who it waits behind', () => {
     const engine = {
       active_cycle: { zone_key: 'zone_1', state: 'flooding', duration_seconds: 60 },
@@ -195,5 +198,115 @@ describe('queue + purge (2026-11-13)', () => {
     expect(s2.purgeDue).toEqual({ at: due, seconds: 60 });
     expect(s3.purgeDue).toBeNull();
     expect(s2.status).toBe('Healthy');
+  });
+});
+
+describe('buildShelves species list', () => {
+  it('keeps the first two in species and the rest in speciesMore', () => {
+    const zones = [zone({ config: {
+      species_list: [{ name: 'Texas Mountain Laurel', latin: 'SOPHORA SECUNDIFLORA' }, { name: 'Chickasaw Plum', latin: 'PRUNUS ANGUSTIFOLIA' },
+        { name: 'Agarita', latin: 'MAHONIA TRIFOLIOLATA' }] } })];
+    const [s] = buildShelves(inputs({ zones }));
+    expect(s.species).toBe('Texas Mountain Laurel + Chickasaw Plum');
+    expect(s.speciesList.map((x) => x.name)).toEqual(['Texas Mountain Laurel', 'Chickasaw Plum', 'Agarita']);
+    expect(s.speciesMore.map((x) => x.name)).toEqual(['Agarita']);
+    expect(s.tag).toBe('SOPHORA SECUNDIFLORA · PRUNUS ANGUSTIFOLIA');
+  });
+  it('shows the shelf name for an enabled shelf with no species', () => {
+    const [s] = buildShelves(inputs({ zones: [zone({ config: {} })] }));
+    expect(s.species).toBe('Shelf 2');
+    expect(s.speciesList).toEqual([]);
+  });
+});
+
+describe('rack-wide lighting and fans', () => {
+  it('surfaces the manual lighting override and the schedule', () => {
+    const r = buildRackLighting({
+      lighting: { relay_state: 'on', schedule: { on_time: '06:00', off_time: '19:00' }, override: { mode: 'on', until: iso(-3600e3), actor: 'manual_web' } },
+      fans: null, relays: { relays: [] },
+    });
+    expect(r.lightOn).toBe(true);
+    expect(r.lightOverride.mode).toBe('on');
+    expect(r.lightSchedule).toEqual({ on: '06:00', off: '19:00' });
+  });
+  it('reads the fans from /fans/status, or the relay when it is missing', () => {
+    const relays = { relays: [{ channel: 4, state: 'on' }, { channel: 7, state: 'on' }] };
+    expect(buildRackLighting({ lighting: {}, fans: { relay_state: 'off' }, relays }).fanOn).toBe(false);
+    const fallback = buildRackLighting({ lighting: {}, fans: null, relays });
+    expect(fallback.fanOn).toBe(true);
+    expect(fallback.pumpOn).toBe(true);
+    expect(fallback.fanOverride).toBeNull();
+  });
+});
+
+describe('buildAlerts', () => {
+  const base = { shelves: [], reservoir: 50, reservoirOnline: true, reservoirCutoff: 20, clock: '10:00', rack: { lightOverride: null, fanOverride: null }, ready: true };
+  it('raises a low reservoir only from a fresh reading', () => {
+    expect(buildAlerts({ ...base, reservoir: 15 }).map((a) => a.id)).toEqual(['RES']);
+    expect(buildAlerts({ ...base, reservoir: 0, reservoirOnline: false }).map((a) => a.id)).toEqual(['RESOFF']);
+    expect(buildAlerts({ ...base, reservoirOnline: false, ready: false })).toEqual([]);
+  });
+  it('names shelf problems and forced relays', () => {
+    const shelves = [{ n: '02', active: true, status: SHELF.DRY }, { n: '03', active: false, status: SHELF.DRY }];
+    const out = buildAlerts({ ...base, shelves, rack: { lightOverride: null, fanOverride: { mode: 'on', actor: 'manual_touch', until: null, since: null } } });
+    expect(out.map((a) => a.id)).toEqual(['D02', 'OVF']);
+    expect(out[1].msg).toBe('Fans forced on from the rack panel. Stays that way until switched to Auto.');
+  });
+});
+
+describe('buildSpeciesCatalog', () => {
+  it('maps a species with empty optional fields instead of throwing', () => {
+    const [sp] = buildSpeciesCatalog({ species: [{ id: 'X', common_name: 'Unknown', latin_name: null, category: null, method: null }] });
+    expect(sp).toMatchObject({ id: 'X', species: 'Unknown', tag: '', latin: '', hab: '', category: '' });
+  });
+  it('says category, method and difficulty', () => {
+    const [sp] = buildSpeciesCatalog({ species: [{ id: 'ILDE', common_name: 'Possumhaw', latin_name: 'Ilex decidua', category: 'shrub', method: 'cuttings', difficulty: 3 }] });
+    expect(sp.hab).toBe('Shrub · cuttings · difficulty 3/5');
+    expect(sp.tag).toBe('ILEX DECIDUA');
+  });
+});
+
+describe('reservoir cutoff', () => {
+  it('reads 0 as 0 from both the safety status and the stored settings', () => {
+    expect(buildReservoirCutoff({ reservoir: { min_level: 0 } })).toBe(0);
+    expect(buildStoredReservoirCutoff({ settings: { safety: { min_reservoir_level: 0 } } })).toBe(0);
+  });
+  it('falls back to the default only when the value is missing', () => {
+    expect(buildReservoirCutoff({})).toBe(RESERVOIR_CUTOFF_DEFAULT);
+    expect(buildStoredReservoirCutoff({ settings: {} })).toBe(RESERVOIR_CUTOFF_DEFAULT);
+  });
+});
+
+describe('pruneAcks', () => {
+  it('forgets an acknowledgement once its alert clears', () => {
+    expect(pruneAcks({ D02: true, RES: true }, ['RES'])).toEqual({ RES: true });
+  });
+  it('returns the same object when nothing changed', () => {
+    const acked = { D02: true };
+    expect(pruneAcks(acked, ['D02', 'OVL'])).toBe(acked);
+  });
+});
+
+describe('buildLog: who asked', () => {
+  const ev = (over) => ({ occurred_at: '2026-11-30T14:32:00Z', message: 'Shelf 2 watered', event_type: 'manual_water', actor: 'manual_web', ...over });
+  const em = (e) => buildLog({ events: [e] })[0].em;
+
+  it('adds the person from details_json', () => {
+    expect(em(ev({ details_json: '{"zone":"zone_2","user":"ana"}' }))).toBe('MANUAL WATER · MANUAL_WEB · BY ANA');
+  });
+
+  it('reads the stream form, where details is an object', () => {
+    expect(em(ev({ details: { user: 'ana' } }))).toBe('MANUAL WATER · MANUAL_WEB · BY ANA');
+  });
+
+  it('names the kiosk as Rack Console', () => {
+    expect(em(ev({ actor: 'manual_touch', details_json: '{"user":"Rack Console"}' }))).toBe('MANUAL WATER · MANUAL_TOUCH · BY RACK CONSOLE');
+  });
+
+  it('reads exactly as before without a person', () => {
+    expect(em(ev({}))).toBe('MANUAL WATER · MANUAL_WEB');
+    expect(em(ev({ details_json: '{"zone":"zone_2"}' }))).toBe('MANUAL WATER · MANUAL_WEB');
+    expect(em(ev({ details_json: 'not json' }))).toBe('MANUAL WATER · MANUAL_WEB');
+    expect(em(ev({ actor: null }))).toBe('MANUAL WATER');
   });
 });

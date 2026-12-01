@@ -6,18 +6,29 @@ import (
 	"strings"
 	"testing"
 
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
-// The public page is read-only for anyone who is not signed in — and the
-// operator list is not part of "read-only" (Austin, 2026-11-13).
-func TestListUsersAnonymousForbidden(t *testing.T) {
-	s := &Server{}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/users", nil)
-	w := httptest.NewRecorder()
-	s.handleListUsers(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("anonymous GET /users: want 403, got %d (%s)", w.Code, w.Body.String())
+// The public page is read-only for anyone who is not signed in, and the
+// reads in readGateFor are not part of it: a visitor gets 401 before any
+// handler runs.
+func TestGatedReadsNeedSignIn(t *testing.T) {
+	h := newRouter(Deps{})
+	for _, path := range []string{
+		"/api/v1/users",
+		"/api/v1/system/box", "/api/v1/export/batches.csv", "/api/v1/export/batch-log.csv",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "203.0.113.9:5000"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("anonymous GET %s: want 401, got %d (%s)", path, w.Code, w.Body.String())
+		}
+	}
+	if g, _ := readGateFor("/api/v1/users"); g.role != "admin" {
+		t.Errorf("/users should need a Steward, got %q", g.role)
 	}
 }
 
@@ -68,21 +79,75 @@ func TestEventsAnonymisedForAnonymousCallers(t *testing.T) {
 	if evs[2].Message != "propagationd started" || *evs[2].Actor != "system" {
 		t.Fatalf("non-account event must pass through untouched: %+v", evs[2])
 	}
+	changed := []storage.Event{{EventType: "settings_updated", Message: "settings updated", Actor: &steward}}
+	redactAccountEvents(changed)
+	if *changed[0].Actor != "operator" || changed[0].Message != "settings updated" {
+		t.Fatalf("admin change must keep its message and hide the name: %+v", changed[0])
+	}
 }
 
 func strPtr(s string) *string { return &s }
 
 func TestStreamPayloadAnonymised(t *testing.T) {
-	in := map[string]any{"event_type": "user_signed_in", "message": "austin-test signed in", "actor": "austin-test", "level": "info"}
-	out := redactSystemEvent(in).(map[string]any)
-	if out["message"] != "an operator signed in" || out["actor"] != "operator" || out["level"] != "info" {
+	in := eventlog.SystemEvent{EventType: "user_signed_in", Message: "austin-test signed in", Actor: "austin-test", Level: "info"}
+	out := redactSystemEvent(in).(eventlog.SystemEvent)
+	if out.Message != "an operator signed in" || out.Actor != "operator" || out.Level != "info" {
 		t.Fatalf("stream payload not anonymised: %+v", out)
 	}
-	if in["actor"] != "austin-test" {
+	if in.Actor != "austin-test" {
 		t.Fatal("redaction must not mutate the shared payload")
 	}
-	plain := map[string]any{"event_type": "startup_complete", "message": "propagationd started", "actor": "system"}
-	if got := redactSystemEvent(plain).(map[string]any); got["message"] != "propagationd started" {
+	plain := eventlog.SystemEvent{EventType: "startup_complete", Message: "propagationd started", Actor: "system"}
+	if got := redactSystemEvent(plain).(eventlog.SystemEvent); got.Message != "propagationd started" || got.Actor != "system" {
 		t.Fatalf("non-account event altered: %+v", got)
+	}
+	// An admin change is logged under the user's name; the public stream
+	// shows "operator" instead.
+	change := eventlog.SystemEvent{EventType: "settings_updated", Message: "settings updated", Actor: "austin-test"}
+	if got := redactSystemEvent(change).(eventlog.SystemEvent); got.Actor != "operator" || got.Message != "settings updated" {
+		t.Fatalf("named actor on a settings change not anonymised: %+v", got)
+	}
+}
+
+// TestSetupOnlyFromLoopback (audit 1.2): the LAN is an IoT subnet; only the
+// unit itself may claim first-boot setup.
+func TestSetupOnlyFromLoopback(t *testing.T) {
+	cases := []struct {
+		remote string
+		xff    string
+		want   bool
+	}{
+		{"127.0.0.1:5000", "", true},
+		{"[::1]:5000", "", true},
+		{"192.168.5.20:5000", "", false},
+		{"10.0.0.2:5000", "", false},
+		{"127.0.0.1:5000", "203.0.113.9", false}, // via a proxy on the box
+		{"203.0.113.9:5000", "", false},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/setup", nil)
+		req.RemoteAddr = c.remote
+		if c.xff != "" {
+			req.Header.Set("X-Forwarded-For", c.xff)
+		}
+		if got := setupAllowedFrom(req); got != c.want {
+			t.Errorf("setupAllowedFrom(%s xff=%q) = %v, want %v", c.remote, c.xff, got, c.want)
+		}
+	}
+}
+
+// Redaction does not depend on looking anyone up: any actor that is not one
+// of the controller's own names is shown as "operator", so a deleted user's
+// name never reaches the public feed either.
+func TestPublicActor(t *testing.T) {
+	for _, keep := range []string{"", "system", "api", "camera", "schedule", "safety_supervisor", "manual_touch"} {
+		if got := publicActor(keep); got != keep {
+			t.Errorf("publicActor(%q) = %q, want unchanged", keep, got)
+		}
+	}
+	for _, person := range []string{"austin-test", "a-former-grower", "Steward"} {
+		if got := publicActor(person); got != "operator" {
+			t.Errorf("publicActor(%q) = %q, want operator", person, got)
+		}
 	}
 }

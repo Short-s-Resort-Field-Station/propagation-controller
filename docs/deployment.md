@@ -128,3 +128,39 @@ sudo systemctl disable --now propagation-update.timer                   # opt ou
 A manual `scp` + `install.sh` still works and the updater will leave a
 matching build alone.
 
+With add-ons installed, `/etc/propagation-controller/update.json` lists every
+component, each with its own repository, tag prefix and optional token file:
+
+```json
+{"components": [
+  {"name": "controller", "repo": "Short-s-Resort-Field-Station/propagation-controller", "prefix": "test"},
+  {"name": "vision", "repo": "Short-s-Resort-Field-Station/propagation-vision", "prefix": "build",
+   "token_file": "/etc/propagation-controller/vision.token"}
+]}
+```
+
+The older `{"repo", "prefix"}` form with `update.token` still means the
+controller only. Each component is installed with its own `install.sh`,
+health-checked on its own (an add-on through `<prefix>/health` on the
+controller) and rolled back on its own. See `docs/ADDONS.md` §6.
+
+## Add-ons
+
+The shelf cameras run as the `vision` add-on: their own binary,
+`propagation-vision.service` and `/var/lib/propagation-vision`, listening on
+127.0.0.1 only. The controller learns about an add-on from
+`/etc/propagation-controller/addons.json` (`<data-dir>/addons.json` in
+simulation; `-addons` or `PROPAGATION_ADDONS` overrides), which the add-on's
+installer writes, and re-reads it on SIGHUP:
+
+```sh
+cat /etc/propagation-controller/addons.json
+sudo systemctl kill -s HUP propagationd                     # re-read it
+curl -s http://localhost/api/v1/addons                      # what the controller sees, and whether each is up
+journalctl -u propagationd | grep addon_rejected            # an entry it refused, and why
+```
+
+The controller forwards the add-on's prefix with the caller's identity and
+answers 502 while it is down; the rest of the rack is unaffected. The
+contract is `docs/ADDONS.md`.
+

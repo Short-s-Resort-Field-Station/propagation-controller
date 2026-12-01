@@ -1,6 +1,5 @@
-/* console.css — the web Control Center re-skinned onto the rack face
-   (Austin, 2026-11-13: "this should feel like a departure and like the rest
-   of its software stack"). The paper theme in pgui.css stays as the base;
+/* The web Control Center re-skinned onto the rack face, so it reads as part
+   of the same instrument. The paper theme in pgui.css stays as the base;
    this layer re-tokens it to the instrument panel's dark green face, cream
    ink and the chip / tab / plaque language of the touch screen. Applied by
    body.console (main-dashboard.jsx). */
@@ -21,11 +20,11 @@ body.console {
   --faint: #9C947C;
   --focus-ring: 0 0 0 3px #8CB1B444;
   --face: #2E4A46;
-  /* the touch screen's own tokens, so DialG and the chip language render here */
+  /* the touch screen's own tokens, so the Dial and the chip language render here */
   --sink: #F1E9D5; --sdim: #D3CCB3; --sfaint: #9C947C;
   --sline: #F1E9D547; --sline-soft: #F1E9D526;
   --sage-l: #AEBD99; --ochre-l: #DCAA56; --oxblood-l: #D27151; --river-l: #8CB1B4;
-  --rk3-face: #2E4A46;
+  --gauge-face: #2E4A46;
   background: var(--paper);
   color: var(--ink);
 }
@@ -83,7 +82,7 @@ body.console .db-toast { background: #1B1812F2; border: 1px solid var(--ochre); 
   body.console .db-chips { justify-content: center; }
 }
 @media (max-width: 760px) {
-  /* 2026-11-15 layout audit */
+  /* Touch-sized controls on narrow screens */
   body.console .ctrl-btns .fx-btn { min-height: 46px; white-space: nowrap; }
   body.console .seg button { min-height: 44px; }
   body.console .sc-dial { flex-wrap: wrap; gap: 12px 18px; }
@@ -174,9 +173,9 @@ body.console .scard .mv span { color: var(--char); }
 body.console .scard .barwrap { border: 1px solid var(--rule); background: #00000020; }
 body.console .scard .barwrap .tgt { background: var(--ink); }
 body.console .scard.inactive { opacity: .6; }
-/* the dial row that replaces the moisture bar (dashboard.jsx, 2026-11-13) */
+/* the dial row on each shelf card (dashboard.jsx) */
 body.console .sc-dial { display: flex; align-items: center; gap: 18px; padding: 12px 18px 10px; border-bottom: 1px solid var(--rule-soft); }
-body.console .sc-dial .rk3-dial { flex: none; }
+body.console .sc-dial .gauge-dial { flex: none; }
 body.console .sc-dial .reads { display: grid; grid-template-columns: repeat(3, auto); gap: 6px 22px; align-items: end; }
 body.console .sc-dial .reads .k { font-family: "JetBrains Mono", monospace; font-size: 9px; letter-spacing: .18em; text-transform: uppercase; color: var(--char); }
 body.console .sc-dial .reads .v { font-family: "Zilla Slab", serif; font-weight: 900; font-size: 24px; line-height: 1; color: var(--ink); margin-top: 3px; }
@@ -260,12 +259,12 @@ body.console .env-shelf-h { border-bottom: 1px solid var(--rule); }
 body.console ::selection { background: #8CB1B455; }
 body.console .db-2col .panel .pb .mono { color: var(--char); }
 
-/* Control box panel (2026-11-17): values are words and addresses, not the big
+/* Control box panel: values are words and addresses, not the big
    numerals the other rows carry. */
 body.console .box-panel, .box-panel { margin-top: 18px; }
 .ctrl-row .cv.box-cv { font-family: "JetBrains Mono", monospace; font-weight: 500; font-size: 13px; letter-spacing: 0.02em; min-width: 0; overflow-wrap: anywhere; }
 
-/* Batches tab (2026-11-17). */
+/* Batches tab. */
 .bt-bar { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 16px; }
 .bt-bar a.fx-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .bt-row { cursor: pointer; }
@@ -307,3 +306,13 @@ body.console .box-panel, .box-panel { margin-top: 18px; }
   .bt-print table.lines th, .bt-print table.lines td { border: .75pt solid #000; width: auto; padding: 4pt 6pt; height: 16pt; }
   .bt-print table.lines th:nth-child(1) { width: 16%; } .bt-print table.lines th:nth-child(3) { width: 10%; } .bt-print table.lines th:nth-child(4) { width: 44%; }
 }
+/* More than two species on a shelf */
+.sp-more { display: inline-block; margin-left: 8px; position: relative; }
+.sp-more-btn { font-family: "JetBrains Mono", monospace; font-size: 11px; letter-spacing: 0.04em; background: transparent; border: 1px solid var(--rule); color: inherit; padding: 1px 6px; cursor: pointer; border-radius: 2px; }
+.sp-more-list { list-style: none; margin: 6px 0 0; padding: 6px 10px; border: 1px solid var(--rule); background: var(--paper-2, rgba(0,0,0,0.2)); font-size: 0.92em; }
+.sp-more-list li { margin: 2px 0; }
+.asg-others { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.asg-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 4px 3px 8px; border: 1px solid var(--rule); border-radius: 2px; font-size: 13px; }
+.asg-chip button { background: transparent; border: 0; color: inherit; font-size: 15px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.asg-typed { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; align-items: center; }
+.asg-typed .asg-input { flex: 1 1 160px; min-width: 0; }

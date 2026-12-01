@@ -9,47 +9,24 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/rs/zerolog"
 
+	"propagation-controller/internal/addons"
 	"propagation-controller/internal/auth"
 	"propagation-controller/internal/bus"
 	"propagation-controller/internal/devices"
 	"propagation-controller/internal/devices/sensors"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/irrigation"
 	"propagation-controller/internal/lighting"
-	"propagation-controller/internal/logging"
 	"propagation-controller/internal/notify"
 	"propagation-controller/internal/safety"
 	"propagation-controller/internal/storage"
 )
 
+// Server is the HTTP layer: the dependencies it was built with and when it
+// started.
 type Server struct {
-	mgr          *devices.Manager
-	sensors      *sensors.Service
-	safety       *safety.Supervisor
-	irrigation   *irrigation.Engine
-	powerOff     func() error
-	lighting     *lighting.Service
-	fans         *lighting.Service
-	auth         *auth.Service
-	bus          *bus.Hub
-	moisture     *storage.MoistureRuleRepo
-	schedules    *storage.ScheduleRepo
-	aggregates   *storage.AggregateRepo
-	events       *storage.EventRepo
-	actions      *storage.RelayActionRepo
-	readings     *storage.ReadingRepo
-	deviceRepo   *storage.DeviceRepo
-	settingsRepo *storage.SettingsRepo
-	zones        *storage.ZoneRepo
-	cycles       *storage.CycleRepo
-	profiles     *storage.SpeciesProfileRepo
-	batches      *storage.BatchRepo
-	eventLog     *logging.EventLogger
-	push         *notify.Service
-	pushRepo     *storage.PushRepo
-	db           *sql.DB
-	log          zerolog.Logger
-	startedAt    time.Time
-	simulation   bool
+	Deps
+	startedAt time.Time
 }
 
 type Deps struct {
@@ -61,20 +38,24 @@ type Deps struct {
 	Fans       *lighting.Service
 	// PowerOff powers the controller down after the unit is made safe (nil =
 	// log only, e.g. simulation).
-	PowerOff   func() error
-	Auth       *auth.Service
-	Bus        *bus.Hub
-	Moisture   *storage.MoistureRuleRepo
-	Schedules  *storage.ScheduleRepo
-	Aggregates *storage.AggregateRepo
-	Events     *storage.EventRepo
-	Actions    *storage.RelayActionRepo
-	Readings   *storage.ReadingRepo
-	Devices    *storage.DeviceRepo
-	Settings   *storage.SettingsRepo
-	Zones      *storage.ZoneRepo
-	Cycles     *storage.CycleRepo
-	EventLog   *logging.EventLogger
+	PowerOff     func() error
+	Auth         *auth.Service
+	Bus          *bus.Hub
+	Moisture     *storage.MoistureRuleRepo
+	Schedules    *storage.ScheduleRepo
+	Aggregates   *storage.AggregateRepo
+	EventHistory *storage.EventRepo // reads the event log; EventLog writes it
+	Actions      *storage.RelayActionRepo
+	Readings     *storage.ReadingRepo
+	Devices      *storage.DeviceRepo
+	Settings     *storage.SettingsRepo
+	Zones        *storage.ZoneRepo
+	Cycles       *storage.CycleRepo
+	Profiles     *storage.SpeciesProfileRepo
+	Batches      *storage.BatchRepo
+	// Addons is the add-on list (docs/ADDONS.md); nil means none.
+	Addons     *addons.Registry
+	EventLog   *eventlog.Logger
 	Push       *notify.Service
 	PushRepo   *storage.PushRepo
 	DB         *sql.DB
@@ -88,42 +69,13 @@ func NewRouter(d Deps) http.Handler {
 
 // newRouter builds the route table; split from NewRouter so a test can walk it.
 func newRouter(d Deps) chi.Router {
-	s := &Server{
-		mgr:          d.Manager,
-		sensors:      d.Sensors,
-		safety:       d.Safety,
-		irrigation:   d.Irrigation,
-		lighting:     d.Lighting,
-		fans:         d.Fans,
-		powerOff:     d.PowerOff,
-		auth:         d.Auth,
-		bus:          d.Bus,
-		moisture:     d.Moisture,
-		schedules:    d.Schedules,
-		aggregates:   d.Aggregates,
-		events:       d.Events,
-		actions:      d.Actions,
-		readings:     d.Readings,
-		deviceRepo:   d.Devices,
-		settingsRepo: d.Settings,
-		zones:        d.Zones,
-		cycles:       d.Cycles,
-		// change 3: species profiles repo derives from the shared DB handle —
-		// no new Deps wiring needed at the cmd layer.
-		profiles:   storage.NewSpeciesProfileRepo(d.DB),
-		batches:    storage.NewBatchRepo(d.DB),
-		eventLog:   d.EventLog,
-		push:       d.Push,
-		pushRepo:   d.PushRepo,
-		db:         d.DB,
-		log:        d.Log,
-		startedAt:  time.Now(),
-		simulation: d.Simulation,
-	}
+	s := &Server{Deps: d, startedAt: time.Now()}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
 	r.Use(s.requestLogger)
+	// An add-on's prefix goes to the add-on before any route or role gate.
+	r.Use(s.addonProxy)
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(s.authMiddleware)
@@ -132,7 +84,7 @@ func newRouter(d Deps) chi.Router {
 		r.Post("/auth/setup", s.handleAuthSetup)
 		r.Post("/auth/login", s.handleAuthLogin)
 		r.Post("/auth/logout", s.handleAuthLogout)
-		// Web Push (2026-11-15): phone notifications for signed-in operators.
+		// Web Push: phone notifications for signed-in operators.
 		r.Get("/push/vapid", s.handlePushVAPID)
 		r.Post("/push/subscriptions/lookup", s.handlePushLookup)
 		r.Put("/push/subscriptions", s.handlePushUpsert)
@@ -145,6 +97,11 @@ func newRouter(d Deps) chi.Router {
 
 		r.Get("/health", s.handleHealth)
 
+		// Add-ons: the list the dashboard builds its tabs from, and the door
+		// an add-on on this box writes events through.
+		r.Get("/addons", s.handleListAddons)
+		r.Post("/addons/{name}/events", s.handleAddonEvent)
+
 		r.Get("/relays", s.handleListRelays)
 		r.Get("/relays/{channel}", s.handleGetRelay)
 		r.Post("/relays/{channel}/set", s.handleSetRelay)
@@ -155,6 +112,7 @@ func newRouter(d Deps) chi.Router {
 		r.Get("/devices", s.handleListDevices)
 
 		r.Get("/sensors", s.handleListSensors)
+		r.Get("/sensors/{key}", s.handleGetSensor)
 		r.Get("/sensors/{key}/latest", s.handleSensorLatest)
 		r.Get("/sensors/{key}/readings", s.handleSensorReadings)
 		r.Post("/sensors/{key}/poll", s.handleSensorPoll)
@@ -197,8 +155,8 @@ func newRouter(d Deps) chi.Router {
 		r.Put("/fans/schedule", s.handlePutFanSchedule)
 
 		r.Get("/species", s.handleListSpecies)
-		// change 3: species profiles CRUD (per-species, per-stage saved settings)
-		// 2026-11-17: propagation batches + dated log, and the two-sheet export.
+		// Species profiles CRUD (per-species, per-stage saved settings),
+		// propagation batches + dated log, and the two-sheet export.
 		r.Get("/batches", s.handleListBatches)
 		r.Post("/batches", s.handleCreateBatch)
 		r.Get("/batches/{id}", s.handleGetBatch)
@@ -236,7 +194,7 @@ func newRouter(d Deps) chi.Router {
 // (Cloudflare Worker → Tunnel → this box). The web bundle is built with
 // base "/propagate/", so the kiosk and the LAN dashboard use the prefixed
 // URLs too; the bare root keeps serving the API and assets for scripts, and
-// the two page URLs redirect to their prefixed form (Austin, 2026-11-10).
+// the two page URLs redirect to their prefixed form.
 const PublicPrefix = "/propagate"
 
 func withPublicPrefix(app http.Handler) http.Handler {
@@ -259,7 +217,7 @@ func (s *Server) requestLogger(next http.Handler) http.Handler {
 		start := time.Now()
 		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 		next.ServeHTTP(ww, r)
-		s.log.Debug().
+		s.Log.Debug().
 			Str("method", r.Method).
 			Str("path", r.URL.Path).
 			Int("status", ww.Status()).

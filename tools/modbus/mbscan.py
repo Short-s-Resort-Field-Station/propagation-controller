@@ -1,27 +1,51 @@
-import serial, struct, sys, time
-PORT='/dev/serial/by-id/usb-FTDI_USB-RS485-WE_FTBCX8VV-if00-port0'
-def crc(d):
-    c=0xFFFF
-    for b in d:
-        c^=b
-        for _ in range(8):
-            c=(c>>1)^0xA001 if c&1 else c>>1
-    return struct.pack('<H',c)
-def req(s,addr,fc,reg,n,wait):
-    f=struct.pack('>BBHH',addr,fc,reg,n); f+=crc(f)
-    s.reset_input_buffer(); s.write(f); time.sleep(wait)
-    r=s.read(64)
-    if len(r)>=5 and r[0]==addr and r[1]==fc and crc(r[:-2])==r[-2:]: return r
-    if len(r)>=5 and r[0]==addr and r[1]==fc|0x80: return r
-    return None
-bauds=[int(b) for b in sys.argv[1].split(',')] if len(sys.argv)>1 else [9600,4800,19200]
-addrs=[int(a) for a in sys.argv[2].split(',')] if len(sys.argv)>2 else list(range(1,33))+[0xFF]
-for baud in bauds:
-    s=serial.Serial(PORT,baud,bytesize=8,parity='N',stopbits=1,timeout=0.15)
-    wait=0.12 if baud>=9600 else 0.25
-    for a in addrs:
-        for fc in (3,4):
-            r=req(s,a,fc,0,4,wait)
-            if r: print(f"HIT baud={baud} addr={a} fc={fc} raw={r.hex()}"); sys.stdout.flush()
-    s.close()
-    print(f"scanned baud {baud}"); sys.stdout.flush()
+#!/usr/bin/env python3
+"""Find Modbus devices on the bus: try every address at each baud with fc 3
+and fc 4 and print each reply, including exception replies, as a HIT.
+
+    python3 mbscan.py [BAUDS] [ADDRS]
+        BAUDS  comma-separated, default 9600,4800,19200
+        ADDRS  comma-separated, default 1-32 and 255
+
+Stop the controller daemon first; it owns the bus. Needs pyserial.
+"""
+import sys
+from typing import List, Optional
+
+import rtu
+
+USAGE = "usage: mbscan.py [BAUDS] [ADDRS]   (comma-separated lists)"
+DEFAULT_BAUDS = [9600, 4800, 19200]
+DEFAULT_ADDRS = list(range(1, 33)) + [0xFF]
+# Seconds to wait for a reply: slower bauds take longer to answer.
+FAST_BAUD = 9600
+WAIT_FAST, WAIT_SLOW = 0.12, 0.25
+
+
+def probe(port: "rtu.serial.Serial", addr: int, fc: int, wait: float) -> Optional[bytes]:
+    """The raw reply to a read of registers 0-3, if it is a valid reply or a
+    valid exception reply from addr; else None."""
+    reply = rtu.transact(port, rtu.request(addr, fc, 0, 4), wait, 64)
+    try:
+        return reply if rtu.check_reply(reply, addr, fc) else None
+    except rtu.ModbusException:
+        return reply
+
+
+def main(argv: List[str]) -> None:
+    if len(argv) > 2:
+        sys.exit(USAGE)
+    bauds = rtu.parse_list(argv[0], "BAUDS", 1200, 115200) if len(argv) > 0 else DEFAULT_BAUDS
+    addrs = rtu.parse_list(argv[1], "ADDRS", 0, 255) if len(argv) > 1 else DEFAULT_ADDRS
+    for baud in bauds:
+        wait = WAIT_FAST if baud >= FAST_BAUD else WAIT_SLOW
+        with rtu.open_port(baud, 0.15) as port:
+            for addr in addrs:
+                for fc in (3, 4):
+                    reply = probe(port, addr, fc, wait)
+                    if reply:
+                        print(f"HIT baud={baud} addr={addr} fc={fc} raw={reply.hex()}", flush=True)
+        print(f"scanned baud {baud}", flush=True)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

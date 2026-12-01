@@ -30,12 +30,21 @@ type EventRepo struct{ db *sql.DB }
 func NewEventRepo(db *sql.DB) *EventRepo { return &EventRepo{db: db} }
 
 func (r *EventRepo) Insert(level, eventType, message string, detailsJSON, actor *string) error {
-	_, err := r.db.Exec(
+	_, err := r.InsertID(level, eventType, message, detailsJSON, actor)
+	return err
+}
+
+// InsertID writes one event row and returns its id.
+func (r *EventRepo) InsertID(level, eventType, message string, detailsJSON, actor *string) (int64, error) {
+	res, err := r.db.Exec(
 		`INSERT INTO system_events (level, event_type, message, details_json, actor, occurred_at)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		level, eventType, message, detailsJSON, actor, time.Now().UTC(),
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
 }
 
 func (r *EventRepo) List(f EventFilter) ([]Event, error) {

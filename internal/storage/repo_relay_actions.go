@@ -6,17 +6,20 @@ import (
 )
 
 type RelayAction struct {
-	ID             int64     `json:"id"`
-	RelayChannel   int       `json:"relay_channel"`
-	DeviceKey      *string   `json:"device_key,omitempty"`
-	PreviousState  *string   `json:"previous_state,omitempty"`
-	RequestedState string    `json:"requested_state"`
-	ActualState    *string   `json:"actual_state,omitempty"`
-	Actor          string    `json:"actor"`
-	Reason         *string   `json:"reason,omitempty"`
-	Success        bool      `json:"success"`
-	ErrorMessage   *string   `json:"error_message,omitempty"`
-	OccurredAt     time.Time `json:"occurred_at"`
+	ID             int64   `json:"id"`
+	RelayChannel   int     `json:"relay_channel"`
+	DeviceKey      *string `json:"device_key,omitempty"`
+	PreviousState  *string `json:"previous_state,omitempty"`
+	RequestedState string  `json:"requested_state"`
+	ActualState    *string `json:"actual_state,omitempty"`
+	Actor          string  `json:"actor"` // the screen label: manual_web, manual_touch, api, system, ...
+	// RequestedBy is the signed-in person who asked (a username, or "Rack
+	// Console"); nil when nobody did. Public reads drop it.
+	RequestedBy  *string   `json:"requested_by,omitempty"`
+	Reason       *string   `json:"reason,omitempty"`
+	Success      bool      `json:"success"`
+	ErrorMessage *string   `json:"error_message,omitempty"`
+	OccurredAt   time.Time `json:"occurred_at"`
 }
 
 type RelayActionRepo struct{ db *sql.DB }
@@ -26,10 +29,10 @@ func NewRelayActionRepo(db *sql.DB) *RelayActionRepo { return &RelayActionRepo{d
 func (r *RelayActionRepo) Insert(a RelayAction) error {
 	_, err := r.db.Exec(
 		`INSERT INTO relay_actions
-		 (relay_channel, device_key, previous_state, requested_state, actual_state, actor, reason, success, error_message, occurred_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 (relay_channel, device_key, previous_state, requested_state, actual_state, actor, requested_by, reason, success, error_message, occurred_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		a.RelayChannel, a.DeviceKey, a.PreviousState, a.RequestedState, a.ActualState,
-		a.Actor, a.Reason, a.Success, a.ErrorMessage, time.Now().UTC(),
+		a.Actor, a.RequestedBy, a.Reason, a.Success, a.ErrorMessage, time.Now().UTC(),
 	)
 	return err
 }
@@ -39,7 +42,7 @@ func (r *RelayActionRepo) List(from, to *time.Time, limit int) ([]RelayAction, e
 		limit = 100
 	}
 	query := `SELECT id, relay_channel, device_key, previous_state, requested_state, actual_state,
-	                 actor, reason, success, error_message, occurred_at
+	                 actor, requested_by, reason, success, error_message, occurred_at
 	          FROM relay_actions WHERE 1=1`
 	args := []any{}
 	if from != nil {
@@ -63,7 +66,7 @@ func (r *RelayActionRepo) List(from, to *time.Time, limit int) ([]RelayAction, e
 	for rows.Next() {
 		var a RelayAction
 		if err := rows.Scan(&a.ID, &a.RelayChannel, &a.DeviceKey, &a.PreviousState, &a.RequestedState,
-			&a.ActualState, &a.Actor, &a.Reason, &a.Success, &a.ErrorMessage, &a.OccurredAt); err != nil {
+			&a.ActualState, &a.Actor, &a.RequestedBy, &a.Reason, &a.Success, &a.ErrorMessage, &a.OccurredAt); err != nil {
 			return nil, err
 		}
 		actions = append(actions, a)

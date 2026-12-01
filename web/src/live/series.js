@@ -1,17 +1,11 @@
-// Environmental-tab series built from the readings API (Phase 7; timeline
-// rebuild 2026-11-11). Every metric is a set of time-stamped points per shelf
-// — { t, v, lo, hi } — so the charts draw a true date axis: 5-minute buckets
-// of raw readings for the 24-hour view, hourly aggregates beyond that.
+// Environmental-tab series built from the readings API. Every metric is a
+// set of time-stamped points per shelf, { t, v, lo, hi }, so the charts draw
+// a true date axis: 5-minute buckets of raw readings for the 24-hour view,
+// hourly aggregates beyond that.
 
 import { api } from './api.js';
 import { cToF, siblingKey } from './adapter.js';
-
-export const WINDOWS = {
-  '24 Hours': { hours: 24, interval: '5m' },
-  '7 Days': { hours: 168, interval: 'hour' },
-  '30 Days': { hours: 720, interval: 'hour' },
-  'Season': { hours: 2160, interval: 'hour' },
-};
+import { PERIODS, DEFAULT_PERIOD } from '../common/time.js';
 const COLORS = ['var(--river)', 'var(--ochre)', 'var(--sage)', 'var(--oxblood)'];
 
 const toPoints = (aggs, fn) => (aggs || [])
@@ -38,29 +32,36 @@ export function yBounds(series, defLo, defHi, step = 1, floor = null) {
   return [a, b];
 }
 
-// One metric across the active shelves. Audit 3.8: every series is keyed off
-// the shelf's own probe key (soil_sensor_key), never the shelf number.
-// `target(shelf)` returns the shelf's ideal [lo, hi] for this metric (or null)
-// — drawn as a band through the chart (Austin, 2026-11-11).
+// One metric across the active shelves. Every series is keyed off the
+// shelf's own probe key (soil_sensor_key), never the shelf number.
+// `target(shelf)` returns the shelf's ideal [lo, hi] for this metric (or
+// null), drawn as a band through the chart. A 404 means the shelf has no
+// such probe; any other failure is counted in `errors`.
 async function metric(active, channel, fn, from, interval, colorOffset, target = () => null) {
   const series = [];
   const byShelf = {};
+  let errors = 0;
   for (const s of active) {
     try {
       const key = channel ? siblingKey(s.sensorKey, channel) : s.sensorKey;
       const r = await api.series(key, from, interval);
-      const points = toPoints(r.aggregates, fn);
+      const points = toPoints(r.points, fn);
       if (points.length) {
         byShelf[s.n] = points.map((p) => p.v);
         series.push({ n: s.n, color: COLORS[(series.length + colorOffset) % COLORS.length], label: `Shelf ${s.n}`, points, target: target(s) });
       }
-    } catch { /* no probe / no data for this shelf */ }
+    } catch (e) {
+      if (!e || e.status !== 404) errors++;
+    }
   }
-  return { series, byShelf };
+  return { series, byShelf, errors };
 }
 
+// `errors` counts the series and cycle reads that failed for a reason other
+// than a missing probe, so the tab can tell "no readings" from "could not
+// read them".
 export async function getEnvSeries(period, shelves) {
-  const win = WINDOWS[period] || WINDOWS['7 Days'];
+  const win = PERIODS[period] || PERIODS[DEFAULT_PERIOD];
   const toMs = Date.now();
   const fromMs = toMs - win.hours * 3600e3;
   const from = new Date(fromMs).toISOString();
@@ -70,14 +71,14 @@ export async function getEnvSeries(period, shelves) {
   // Moisture's ideal = the shelf's rule: water below `lo`, re-armed above `hi`.
   const moist = await metric(active, null, (v) => Math.round(v * 10) / 10, from, win.interval, 0,
     (s) => (s.hasRule === false ? null : band([s.lo, s.hi])));
-  // Root-zone temperature per shelf (each probe has its own channel since the
-  // 2026-11-09 build); adherence scores each shelf against its own trace.
+  // Root-zone temperature per shelf (each probe has its own channel);
+  // adherence scores each shelf against its own trace.
   const temp = await metric(active, 'temperature', cToF, from, win.interval, 3, (s) => band(s.tempBand));
-  // Substrate EC (µS/cm) — the ZTS-3000 probes measure conductivity directly.
+  // Substrate EC (µS/cm): the ZTS-3000 probes measure conductivity directly.
   const ec = await metric(active, 'ec', (v) => Math.round(v), from, win.interval, 2, (s) => band(s.ecBand));
 
-  // change 3: time-in-target — share of buckets inside each shelf's
-  // happy-band over the selected period (monitoring only).
+  // Time in target: the share of buckets inside each shelf's monitoring band
+  // over the selected period.
   const inBand = (arr, band) => {
     if (!band || !arr || !arr.length) return null;
     const [b0, b1] = band;
@@ -90,9 +91,9 @@ export async function getEnvSeries(period, shelves) {
   })).filter((a) => a.ec || a.temp);
 
   // Watering events: minutes of actual pump time per bucket across the range,
-  // plus every pump run per zone for the timeline markers (Austin,
-  // 2026-11-11: mark when the pump ran). Drains and purges never run the
-  // pump (actual 0) and are left off the charts.
+  // plus every pump run per zone for the timeline markers. Drains and purges
+  // never run the pump (actual 0) and are left off the charts.
+  let errors = moist.errors + temp.errors + ec.errors;
   let water = new Array(14).fill(0);
   const runsByZone = {};
   try {
@@ -108,14 +109,16 @@ export async function getEnvSeries(period, shelves) {
       water[idx] += secs / 60;
       (runsByZone[c.zone_key] = runsByZone[c.zone_key] || []).push({
         t0: t, t1: t + secs * 1000, mins: Math.round(secs / 6) / 10,
-        source: c.trigger_source || c.trigger_type || '', result: c.result || '',
+        source: c.trigger_source || c.trigger_type || '', by: c.requested_by || '', result: c.result || '',
       });
     }
     water = water.map((v) => Math.round(v * 10) / 10);
-  } catch { /* cycles unavailable */ }
+  } catch {
+    errors++;
+  }
 
-  // One section per shelf (Austin, 2026-11-11: keep the data readable) —
-  // each shelf's three traces with Y bounds that hug that shelf alone.
+  // One section per shelf, each with its three traces and Y bounds that hug
+  // that shelf alone.
   const perShelf = active.map((s) => {
     const pick = (m) => m.series.filter((x) => x.n === s.n);
     const mo = pick(moist), te = pick(temp), e = pick(ec);
@@ -132,5 +135,6 @@ export async function getEnvSeries(period, shelves) {
     range: { fromMs, toMs },
     perShelf,
     water, adherence,
+    errors,
   };
 }

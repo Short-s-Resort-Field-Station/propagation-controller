@@ -12,6 +12,7 @@ web:
 	rm -rf internal/api/webdist
 	mkdir -p internal/api/webdist
 	cp -r web/dist/* internal/api/webdist/
+	touch internal/api/webdist/.gitkeep
 	$(MAKE) build
 
 test:

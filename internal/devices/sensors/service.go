@@ -10,8 +10,10 @@ import (
 	"github.com/rs/zerolog"
 
 	"propagation-controller/internal/bus"
+	"propagation-controller/internal/devices/health"
 	"propagation-controller/internal/devices/modbus"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
+	"propagation-controller/internal/fault"
 	"propagation-controller/internal/storage"
 )
 
@@ -21,7 +23,7 @@ type Service struct {
 	bus        modbus.Bus
 	readings   *storage.ReadingRepo
 	devices    *storage.DeviceRepo
-	events     *logging.EventLogger
+	events     *eventlog.Logger
 	log        zerolog.Logger
 	simulation bool
 
@@ -31,9 +33,6 @@ type Service struct {
 	rootCtx context.Context
 	pollers map[string]*poller // by device_key
 }
-
-// AttachHub enables live sensor_reading events over SSE.
-func (s *Service) AttachHub(h *bus.Hub) { s.hub = h }
 
 type poller struct {
 	cancel   context.CancelFunc
@@ -54,9 +53,8 @@ type poller struct {
 const reseatSettle = 2 * time.Minute
 
 // flagOutOfMedia marks a soil probe's readings as taken in air when its
-// moisture channel reads under storage.OutOfMediaBelow (Austin, 2026-11-11:
-// pulling a probe to move it must not drag the averages down or trigger a
-// soak). The rows are still stored, with quality "out_of_media"; charts,
+// moisture channel reads under storage.OutOfMediaBelow (pulling a probe to
+// move it must not drag the averages down or trigger a soak). The rows are still stored, with quality "out_of_media"; charts,
 // aggregates and the moisture automation skip them.
 func (s *Service) flagOutOfMedia(deviceKey string, p *poller, readings []Reading) {
 	moisture, found := 0.0, false
@@ -89,23 +87,33 @@ func (s *Service) flagOutOfMedia(deviceKey string, p *poller, readings []Reading
 	case air && !wasAir:
 		s.events.Warn("probe_out_of_media",
 			fmt.Sprintf("probe %s reads air — readings set aside until it is back in the pot", deviceKey),
-			"system", map[string]any{"device_key": deviceKey})
+			"system", map[string]any{eventlog.DetailDeviceKey: deviceKey})
 	case !air && wasAir:
 		s.events.Info("probe_reseated",
 			fmt.Sprintf("probe %s is back in media — readings count again in %s", deviceKey, reseatSettle),
-			"system", map[string]any{"device_key": deviceKey})
+			"system", map[string]any{eventlog.DetailDeviceKey: deviceKey})
 	}
 }
 
-func NewService(bus modbus.Bus, readings *storage.ReadingRepo, devices *storage.DeviceRepo,
-	events *logging.EventLogger, log zerolog.Logger, simulation bool) *Service {
+type Deps struct {
+	Bus        modbus.Bus
+	Readings   *storage.ReadingRepo
+	Devices    *storage.DeviceRepo
+	Events     *eventlog.Logger
+	Log        zerolog.Logger
+	Simulation bool
+	Hub        *bus.Hub
+}
+
+func NewService(d Deps) *Service {
 	return &Service{
-		bus:        bus,
-		readings:   readings,
-		devices:    devices,
-		events:     events,
-		log:        log,
-		simulation: simulation,
+		hub:        d.Hub,
+		bus:        d.Bus,
+		readings:   d.Readings,
+		devices:    d.Devices,
+		events:     d.Events,
+		log:        d.Log,
+		simulation: d.Simulation,
 		pollers:    map[string]*poller{},
 	}
 }
@@ -152,9 +160,9 @@ func (s *Service) EnsureDefaults() error {
 		cfg            Config
 	}{
 		// ZTS-3000 probes at 11-13 @ 9600; see docs/AS-BUILT.md. Addresses are
-		// NOT shelf + 10: Austin swapped the cable-"1" (addr 11) and cable-"2"
-		// (addr 12) probes between shelves 1 and 2 for cord length on
-		// 2026-11-10, and the live DB was patched to match. Keys stay per
+		// NOT shelf + 10: the cable-"1" (addr 11) and cable-"2"
+		// (addr 12) probes were swapped between shelves 1 and 2 for cord
+		// length, and the live DB was patched to match. Keys stay per
 		// shelf so moisture rules (soil_zone_N_moisture) never move.
 		{"soil_zone_1", "Soil Sensor Shelf 1", "soil_sensor", soil(12)},
 		{"soil_zone_2", "Soil Sensor Shelf 2", "soil_sensor", soil(11)},
@@ -168,7 +176,7 @@ func (s *Service) EnsureDefaults() error {
 		if err != nil {
 			return err
 		}
-		if err := s.devices.Upsert(seed.key, seed.name, seed.typ, "generic_modbus", string(body), "unknown"); err != nil {
+		if err := s.devices.Upsert(storage.Device{DeviceKey: seed.key, Name: seed.name, Type: seed.typ, Driver: "generic_modbus", ConfigJSON: string(body), Status: "unknown"}); err != nil {
 			return err
 		}
 		seeded++
@@ -180,7 +188,7 @@ func (s *Service) EnsureDefaults() error {
 }
 
 // ReservoirFullDepthMM is the water depth, sensor tip to surface, when the
-// reservoir is full: a 5-gallon bucket, 13 in (Austin, 2026-11-10). The
+// reservoir is full: a 5-gallon bucket, 13 in. The
 // transmitter reads ~1 cm high at 6 in; calibrate zero/span against a ruler
 // before trusting litres-on-hand.
 const ReservoirFullDepthMM = 330.0
@@ -199,7 +207,7 @@ func (s *Service) Start(ctx context.Context) error {
 	if h := s.bus.Health(ctx); h.Status == "offline" || h.Status == "error" {
 		busStatus = "offline"
 	}
-	if err := s.devices.Upsert("modbus_bus", "RS485 Modbus RTU bus", "modbus_bus", "rtu", "{}", busStatus); err != nil {
+	if err := s.devices.Upsert(storage.Device{DeviceKey: "modbus_bus", Name: "RS485 Modbus RTU bus", Type: "modbus_bus", Driver: "rtu", ConfigJSON: "{}", Status: busStatus}); err != nil {
 		return err
 	}
 
@@ -213,10 +221,24 @@ func (s *Service) Start(ctx context.Context) error {
 		}
 		if err := s.startPoller(dev); err != nil {
 			s.events.Error("sensor_start_failed", fmt.Sprintf("sensor %s failed to start", dev.DeviceKey),
-				"startup", map[string]any{"device_key": dev.DeviceKey, "error": err.Error()})
+				"startup", map[string]any{eventlog.DetailDeviceKey: dev.DeviceKey, "error": err.Error()})
 		}
 	}
 	return nil
+}
+
+// isSensor: the devices this service owns are the ones on the generic
+// Modbus driver; relay channels and the bus itself share the devices table.
+func isSensor(d storage.Device) bool { return d.Driver == "generic_modbus" }
+
+// sensorDevice is the sensor with this key, or nil if there is none (or the
+// key names a relay channel or other non-sensor device).
+func (s *Service) sensorDevice(deviceKey string) (*storage.Device, error) {
+	dev, err := s.devices.GetByKey(deviceKey)
+	if err != nil || dev == nil || !isSensor(*dev) {
+		return nil, err
+	}
+	return dev, nil
 }
 
 func (s *Service) sensorDevices() ([]storage.Device, error) {
@@ -226,7 +248,7 @@ func (s *Service) sensorDevices() ([]storage.Device, error) {
 	}
 	var out []storage.Device
 	for _, d := range all {
-		if d.Driver == "generic_modbus" {
+		if isSensor(d) {
 			out = append(out, d)
 		}
 	}
@@ -294,9 +316,9 @@ func (s *Service) pollOnce(ctx context.Context, deviceKey string, p *poller) {
 		if wentOffline {
 			errMsg := err.Error()
 			s.devices.SetStatus(deviceKey, "offline", &errMsg)
-			s.events.Warn("device_status_change",
+			s.events.Warn(eventlog.EventDeviceStatusChanged,
 				fmt.Sprintf("sensor %s is offline after %d consecutive failures", deviceKey, threshold),
-				"system", map[string]any{"device_key": deviceKey, "status": "offline", "error": errMsg})
+				"system", map[string]any{eventlog.DetailDeviceKey: deviceKey, eventlog.DetailStatus: "offline", "error": errMsg})
 		}
 		return
 	}
@@ -324,8 +346,8 @@ func (s *Service) pollOnce(ctx context.Context, deviceKey string, p *poller) {
 	s.devices.SetStatus(deviceKey, status, nil)
 	s.hub.Publish("sensor_reading", map[string]any{"device_key": deviceKey, "readings": readings})
 	if cameBack {
-		s.events.Info("device_status_change", fmt.Sprintf("sensor %s is back online", deviceKey),
-			"system", map[string]any{"device_key": deviceKey, "status": status})
+		s.events.Info(eventlog.EventDeviceStatusChanged, fmt.Sprintf("sensor %s is back online", deviceKey),
+			"system", map[string]any{eventlog.DetailDeviceKey: deviceKey, eventlog.DetailStatus: status})
 	}
 }
 
@@ -354,18 +376,24 @@ func (s *Service) PollNow(ctx context.Context, deviceKey string) ([]Reading, err
 	return readings, nil
 }
 
+// Kinds of refusal from UpdateConfig, for errors.Is; the message is the reason.
+var (
+	ErrInvalidConfig = fault.NewKind(fault.Invalid, "invalid sensor config")
+	ErrUnknownSensor = fault.NewKind(fault.NotFound, "unknown sensor")
+)
+
 // UpdateConfig validates and persists a new sensor config, then restarts the
 // poller so changes apply without a service restart (spec §11.1).
-func (s *Service) UpdateConfig(deviceKey string, cfg Config) error {
+func (s *Service) UpdateConfig(deviceKey string, cfg Config, actor string) error {
 	if err := cfg.Validate(); err != nil {
-		return err
+		return fault.Refuse(ErrInvalidConfig, "%v", err)
 	}
-	dev, err := s.devices.GetByKey(deviceKey)
+	dev, err := s.sensorDevice(deviceKey)
 	if err != nil {
 		return err
 	}
 	if dev == nil {
-		return fmt.Errorf("unknown sensor %q", deviceKey)
+		return fault.Refuse(ErrUnknownSensor, "unknown sensor %q", deviceKey)
 	}
 	body, err := json.Marshal(cfg)
 	if err != nil {
@@ -375,7 +403,7 @@ func (s *Service) UpdateConfig(deviceKey string, cfg Config) error {
 		return err
 	}
 	s.events.Info("sensor_config_updated", fmt.Sprintf("sensor %s configuration updated", deviceKey),
-		"api", map[string]any{"device_key": deviceKey})
+		actor, map[string]any{eventlog.DetailDeviceKey: deviceKey})
 	dev.ConfigJSON = string(body)
 	return s.startPoller(*dev)
 }
@@ -417,7 +445,7 @@ func (s *Service) ListSensors(ctx context.Context) ([]SensorStatus, error) {
 }
 
 func (s *Service) GetSensor(ctx context.Context, deviceKey string) (*SensorStatus, error) {
-	dev, err := s.devices.GetByKey(deviceKey)
+	dev, err := s.sensorDevice(deviceKey)
 	if err != nil || dev == nil {
 		return nil, err
 	}
@@ -457,7 +485,7 @@ func (s *Service) statusFor(dev storage.Device) (SensorStatus, error) {
 	return st, nil
 }
 
-func (s *Service) BusHealth(ctx context.Context) modbus.Health {
+func (s *Service) BusHealth(ctx context.Context) health.Health {
 	return s.bus.Health(ctx)
 }
 

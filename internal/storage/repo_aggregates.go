@@ -133,13 +133,3 @@ func (r *AggregateRepo) List(sensorKey string, from, to *time.Time, limit int) (
 	}
 	return out, rows.Err()
 }
-
-// DeleteRawBefore prunes raw readings older than the cutoff (spec §14.1).
-func (r *ReadingRepo) DeleteRawBefore(cutoff time.Time) (int64, error) {
-	res, err := r.db.Exec(`DELETE FROM sensor_readings WHERE read_at < ?`, cutoff.UTC())
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
-}

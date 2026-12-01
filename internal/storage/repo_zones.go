@@ -5,6 +5,11 @@ import (
 	"errors"
 )
 
+// Zone is one shelf of the rack: its valve, its soil probe and its watering
+// limits. "Zone" (zone_key, zone_1..) is the name in the database, the API
+// and the code; "shelf" (Shelf 1..) is the name people see on the screens,
+// and in notifications. They are the same
+// thing; code uses zone for identifiers and shelf only in user-facing text.
 type Zone struct {
 	ID                int64    `json:"id"`
 	ZoneKey           string   `json:"zone_key"`

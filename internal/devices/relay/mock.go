@@ -3,6 +3,7 @@ package relay
 import (
 	"context"
 	"fmt"
+	"propagation-controller/internal/devices/health"
 	"sync"
 	"time"
 )
@@ -73,12 +74,12 @@ func (m *Mock) GetAll(ctx context.Context) (map[int]State, error) {
 	return out, nil
 }
 
-func (m *Mock) Health(ctx context.Context) Health {
+func (m *Mock) Health(ctx context.Context) health.Health {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	status := "simulated"
 	if !m.opened {
 		status = "offline"
 	}
-	return Health{Status: status, LastSeen: time.Now(), Info: map[string]string{"driver": "mock"}}
+	return health.Health{Status: status, LastSeen: time.Now(), Info: map[string]string{"driver": "mock"}}
 }

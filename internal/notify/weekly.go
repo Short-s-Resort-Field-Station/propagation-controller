@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"propagation-controller/internal/storage"
 )
 
-// Weekly summary (2026-11-17): one short message on Monday morning saying how
+// Weekly summary: one short message on Monday morning saying how
 // last week went, so a normal week does not need the dashboard opened.
 
 // CatSummary is the switch for it on each phone; on by default.
@@ -64,22 +66,69 @@ func WeeklyText(shelves []WeeklyShelf) (body string, ok bool) {
 	return strings.Join(parts, ". ") + ".", true
 }
 
+// WeeklySource is what the weekly summary reads: the batches on each shelf
+// and what the rack measured there.
+type WeeklySource interface {
+	List() ([]storage.Batch, error)
+	Conditions(zoneKey string, from, to time.Time) (storage.ShelfConditions, error)
+}
+
+// SentWeekStore keeps the week last summarised, across restarts.
+type SentWeekStore interface {
+	GetString(key string) (string, error)
+	SetString(key, value string) error
+}
+
+const weeklySentKey = "weekly_summary_sent"
+
+// weeklyShelves reads one week for every shelf: its newest batch and the
+// waterings and moisture range measured there.
+func (s *Service) weeklyShelves(batches WeeklySource, from, to time.Time) ([]WeeklyShelf, error) {
+	zones, err := s.zones.List()
+	if err != nil {
+		return nil, err
+	}
+	onShelf := map[string]string{}
+	if list, err := batches.List(); err == nil {
+		for _, b := range list {
+			if b.ZoneKey != "" && onShelf[b.ZoneKey] == "" {
+				onShelf[b.ZoneKey] = b.BatchCode
+			}
+		}
+	}
+	var out []WeeklyShelf
+	for _, z := range zones {
+		c, err := batches.Conditions(z.ZoneKey, from, to)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, WeeklyShelf{Name: z.Name, Batch: onShelf[z.ZoneKey],
+			Waterings: c.Waterings, Low: c.MoistureLow, High: c.MoistureHigh})
+	}
+	return out, nil
+}
+
 // StartWeekly checks every ten minutes whether the weekly summary is due and
-// sends it once. build reads the week from the database; lastSent/markSent
-// keep the sent week across restarts.
-func (s *Service) StartWeekly(ctx context.Context, build func(from, to time.Time) ([]WeeklyShelf, error),
-	lastSent func() string, markSent func(string)) {
+// sends it once; the sent week is kept in settings across restarts.
+func (s *Service) StartWeekly(ctx context.Context, batches WeeklySource, sent SentWeekStore) {
 	check := func() {
-		key, from, to, due := WeekDue(time.Now(), lastSent())
+		last, err := sent.GetString(weeklySentKey)
+		if err != nil {
+			s.log.Warn().Err(err).Msg("weekly summary: could not read the last sent week")
+			return
+		}
+		key, from, to, due := WeekDue(time.Now(), last)
 		if !due {
 			return
 		}
-		shelves, err := build(from, to)
+		shelves, err := s.weeklyShelves(batches, from, to)
 		if err != nil {
 			s.log.Warn().Err(err).Msg("weekly summary: could not read the week")
 			return // try again next tick
 		}
-		markSent(key)
+		if err := sent.SetString(weeklySentKey, key); err != nil {
+			s.log.Warn().Err(err).Msg("weekly summary: could not record the sent week")
+		}
 		body, ok := WeeklyText(shelves)
 		if !ok {
 			return

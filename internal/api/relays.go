@@ -1,7 +1,7 @@
 package api
 
 import (
-	"encoding/json"
+	"context"
 	"net/http"
 	"strconv"
 
@@ -9,6 +9,7 @@ import (
 
 	"propagation-controller/internal/devices"
 	"propagation-controller/internal/devices/relay"
+	"propagation-controller/internal/eventlog"
 )
 
 // maxManualPumpSeconds bounds a raw pump-on from the relay endpoint. Manual
@@ -16,28 +17,55 @@ import (
 // this path exists for bench checks, where a minute is plenty.
 const maxManualPumpSeconds = 60
 
-// wateringChannels are the relays the irrigation engine drives: the three
-// shelf valves, the spare reserved for a fourth, and the pump. Raw commands
-// on them are refused while a cycle is active so nobody closes a valve
-// under a running pump (audit 2026-11-10, 2.4). Lights and fans are always
-// free; "off" on any channel is always allowed.
-var wateringChannels = map[int]bool{1: true, 2: true, 3: true, 5: true, devices.PumpChannel: true}
-
 var allowedActors = map[string]bool{
 	"api":          true,
 	"manual_web":   true,
 	"manual_touch": true,
 }
 
+// The body's "actor" says which screen sent a command. Two rules:
+//
+//   - startActor, for commands that start something (a relay on, a run, a
+//     drain): an unknown actor is a 400, so a typo is caught before water
+//     moves.
+//   - stopActor, for commands that stop or make safe (stop, all-off, e-stop,
+//     reset, lights, shutdown): an unknown actor is recorded as "api" and
+//     the command still runs. A stop must never fail on a label.
+//
+// Both treat an empty actor as "api".
+func startActor(raw string) (string, bool) {
+	if raw == "" {
+		return "api", true
+	}
+	return raw, allowedActors[raw]
+}
+
+func stopActor(raw string) string {
+	if !allowedActors[raw] {
+		return "api"
+	}
+	return raw
+}
+
+const badActor = "actor must be api, manual_web, or manual_touch"
+
+// makeSafe stops any cycle, then forces every relay off: irrigation first
+// so the state machine does not fight the all-off. ctx carries the person
+// who asked, if anyone did.
+func (s *Server) makeSafe(ctx context.Context, actor, reason string) error {
+	s.Irrigation.StopAll(ctx, actor)
+	return s.Manager.AllOff(ctx, actor, reason)
+}
+
 func (s *Server) handleListRelays(w http.ResponseWriter, r *http.Request) {
-	infos, err := s.mgr.Snapshot(r.Context())
+	infos, err := s.Manager.Snapshot(r.Context())
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "relay controller unavailable: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"relays":     infos,
-		"controller": s.mgr.ControllerHealth(r.Context()),
+		"controller": s.Manager.ControllerHealth(r.Context()),
 	})
 }
 
@@ -46,7 +74,7 @@ func (s *Server) handleGetRelay(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	info, err := s.mgr.GetRelay(r.Context(), channel)
+	info, err := s.Manager.GetRelay(r.Context(), channel)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, err.Error())
 		return
@@ -70,7 +98,7 @@ func (s *Server) handleSetRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req setRelayRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
@@ -83,12 +111,9 @@ func (s *Server) handleSetRelay(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "timeout_seconds must be >= 0")
 		return
 	}
-	actor := req.Actor
-	if actor == "" {
-		actor = "api"
-	}
-	if !allowedActors[actor] {
-		writeError(w, http.StatusBadRequest, "actor must be api, manual_web, or manual_touch")
+	actor, ok := startActor(req.Actor)
+	if !ok {
+		writeError(w, http.StatusBadRequest, badActor)
 		return
 	}
 	if state == relay.On {
@@ -100,8 +125,8 @@ func (s *Server) handleSetRelay(w http.ResponseWriter, r *http.Request) {
 				"pump-on requires timeout_seconds between 1 and 60; use the zone run endpoint for watering")
 			return
 		}
-		if wateringChannels[channel] {
-			if active := s.irrigation.Status().Active; active != nil {
+		if devices.IsWateringChannel(channel) {
+			if active := s.Irrigation.Status().Active; active != nil {
 				writeError(w, http.StatusConflict,
 					"irrigation cycle active on "+active.ZoneKey+" — stop it before commanding valves or the pump directly")
 				return
@@ -111,12 +136,12 @@ func (s *Server) handleSetRelay(w http.ResponseWriter, r *http.Request) {
 
 	// The safety supervisor gates every relay-on command (spec §12); off is
 	// always allowed.
-	if err := s.safety.Authorize(channel, state); err != nil {
+	if err := s.Safety.Authorize(channel, state); err != nil {
 		writeError(w, http.StatusLocked, err.Error())
 		return
 	}
 
-	previous, err := s.mgr.SetRelay(r.Context(), channel, state, actor, req.Reason, req.TimeoutSeconds)
+	previous, err := s.Manager.SetRelay(r.Context(), channel, state, actor, req.Reason, req.TimeoutSeconds)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "relay command failed: "+err.Error())
 		return
@@ -135,32 +160,18 @@ func (s *Server) handleAllOff(w http.ResponseWriter, r *http.Request) {
 		Actor  string `json:"actor"`
 	}
 	// Body is optional for all-off; it must work from a bare curl.
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
 	reason := req.Reason
 	if reason == "" {
 		reason = "all-off requested"
 	}
-	// Stop irrigation first so the state machine doesn't fight the all-off.
-	s.irrigation.StopAll(actor)
-	if err := s.mgr.AllOff(r.Context(), actor, reason); err != nil {
+	if err := s.makeSafe(r.Context(), actor, reason); err != nil {
 		writeError(w, http.StatusBadGateway, "all-off completed with errors: "+err.Error())
 		return
 	}
-	s.eventLog.Info("relays_all_off", "all relays turned off", actor, nil)
+	s.EventLog.Info("relays_all_off", "all relays turned off", actor, eventlog.WithUser(nil, requestedBy(r)))
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
-}
-
-func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
-	list, err := s.deviceRepo.List()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"devices": list})
 }
 
 func parseChannel(w http.ResponseWriter, r *http.Request) (int, bool) {

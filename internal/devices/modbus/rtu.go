@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"propagation-controller/internal/devices/health"
 	"sync"
 	"time"
 
@@ -19,7 +20,7 @@ type RTUBus struct {
 	handler *gm.RTUClientHandler
 	client  gm.Client
 	opened  bool
-	health  Health
+	health  health.Health
 }
 
 const (
@@ -37,7 +38,7 @@ func NewRTUBus(port string, baud int) *RTUBus {
 	return &RTUBus{
 		handler: h,
 		client:  gm.NewClient(h),
-		health:  Health{Status: "offline", Info: map[string]string{"port": port, "baud": fmt.Sprint(baud)}},
+		health:  health.Health{Status: "offline", Info: map[string]string{"port": port, "baud": fmt.Sprint(baud)}},
 	}
 }
 
@@ -113,6 +114,23 @@ func (b *RTUBus) readLocked(slaveID uint8, functionCode uint8, address, quantity
 	}
 }
 
+// WriteRegister writes one holding register (function code 6). It is not on
+// the Bus interface: the daemon only reads, and only the probe-address tool
+// writes (to move a probe to a new slave address).
+func (b *RTUBus) WriteRegister(ctx context.Context, slaveID uint8, address, value uint16) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.opened {
+		return errors.New("modbus bus not open")
+	}
+	b.handler.SlaveId = slaveID
+	if _, err := b.client.WriteSingleRegister(address, value); err != nil {
+		b.recordError(err)
+		return err
+	}
+	return nil
+}
+
 func (b *RTUBus) Scan(ctx context.Context, start, end uint8) ([]uint8, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -139,7 +157,7 @@ func (b *RTUBus) Scan(ctx context.Context, start, end uint8) ([]uint8, error) {
 	return found, nil
 }
 
-func (b *RTUBus) Health(ctx context.Context) Health {
+func (b *RTUBus) Health(ctx context.Context) health.Health {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.health

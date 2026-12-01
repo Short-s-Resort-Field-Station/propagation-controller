@@ -1,34 +1,28 @@
-// Maps propagationd API responses onto the design handoff's state shapes
-// (§7 Data Model & Contract). The UI is a pure function of what this builds.
+// Maps propagationd API responses onto the shapes the surfaces draw. The UI is
+// a pure function of what this builds. The stored settings are read in
+// storedSettings.js and the alerts are built in alerts.js.
+import { fmtClock, fmtDate, fmtStamp } from '../common/time.js';
+import { SHELF, RACK } from '../common/status.js';
 
-// Relay channel (spec 1-indexed) carrying the ganged circulation fans — as
-// built: Numato silkscreen 3. Keep in sync with devices.FansChannel.
-// Pump relay (software channel 7, silkscreen 6) — the footer's truth-light reads it.
+// Relay channels (software numbering, 1-indexed). The fans are the ganged
+// circulation circuit (Numato silkscreen 3); keep in sync with
+// devices.FansChannel. The pump relay (silkscreen 6) is read back for the
+// list face's pump light.
 export const PUMP_RELAY = 7;
 export const FANS_RELAY = 4;
 
+// The reservoir lockout level the daemon uses when none is stored. The API
+// reads it back as safety.reservoir.min_level on /safety/status and stores it
+// as settings.safety.min_reservoir_level; the UI calls it reservoirCutoff.
+export const RESERVOIR_CUTOFF_DEFAULT = 20;
+
 const CAT_STRIPE = {
-  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)',
+  canopy: 'var(--sage-deep)', nurse: 'var(--ochre)', riparian: 'var(--river)', wildflower: 'var(--ochre)', wetland: 'var(--river)',
   wildlife: 'var(--ochre)', specialty: 'var(--oxblood)', shrub: 'var(--sage)',
   vine: 'var(--sage)', grass: 'var(--river)',
 };
 
 export const cToF = (c) => Math.round(c * 9 / 5 + 32);
-
-export function fmtClock(d = new Date()) {
-  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-}
-
-export function fmtDay(d = new Date()) {
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)} / ${p(d.getDate())} / ${String(d.getFullYear()).slice(2)}`;
-}
-
-function fmtTs(iso) {
-  const d = new Date(iso);
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${String(d.getFullYear()).slice(2)} ${p(d.getHours())}:${p(d.getMinutes())}`;
-}
 
 const EVENT_SEV = {
   error: 'var(--oxblood)',
@@ -43,31 +37,71 @@ function eventColor(e) {
   return 'var(--sage)';
 }
 
-// Audit 3.8: zone_key "zone_7" → "07"; falls back to list position only when
-// the key carries no number.
+// zone_key "zone_7" → "07"; falls back to list position only when the key
+// carries no number.
 export function shelfNumber(zoneKey, index = 0) {
   const m = /zone_(\d+)/.exec(zoneKey || '');
   return String(m ? Number(m[1]) : index + 1).padStart(2, '0');
 }
 
-// Audit 3.8: a shelf's temperature/EC keys are siblings of its moisture key
+// A shelf's temperature and EC keys are siblings of its moisture key
 // (soil_zone_2_moisture → soil_zone_2_temperature), never the array index.
 export function siblingKey(sensorKey, name) {
   if (!sensorKey) return null;
   return sensorKey.replace(/_moisture$/, '_' + name);
 }
 
-// Build the design's shelf objects from zones + sensors + lighting + rules.
-export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, maintenance }) {
+const ALARM_STATUSES = new Set([SHELF.SENSOR_FAULT, SHELF.DRY, SHELF.MONITORING]);
+
+/**
+ * One shelf as every surface draws it. Lighting and fans are rack-wide and
+ * live on the hook state, never on a shelf.
+ *
+ * @typedef {Object} Shelf
+ * @property {string} n            display number, zero-padded ('07'); display only
+ * @property {string} zoneKey      the API's zone key; every action takes this
+ * @property {?string} sensorKey   the moisture probe's key, or null
+ * @property {boolean} active      the zone is enabled
+ * @property {boolean} assigned    a species is recorded (a disabled, assigned shelf is paused)
+ * @property {?{state:string, duration:number}} cycle  the live cycle phase, or null when idle
+ * @property {?{pos:number, kind:string, behind:?string}} queued  queue place, or null
+ * @property {?{at:string, seconds:number}} purgeDue  an armed post-drain purge, or null
+ * @property {boolean} hasRule     a moisture rule exists (without one there is no target band)
+ * @property {string} species      first two common names, joined with ' + '
+ * @property {string} tag          first two Latin names, upper case
+ * @property {string} latin        first two Latin names as written, joined with ' · '
+ * @property {{name:string, latin:string}[]} speciesList  every species on the shelf
+ * @property {{name:string, latin:string}[]} speciesMore  the species after the first two
+ * @property {?number[]} ecBand    [min, max] µS/cm, or null
+ * @property {?number[]} tempBand  [min, max] °F, or null
+ * @property {string} speciesId
+ * @property {number} profileId
+ * @property {string} profileName
+ * @property {string} stage
+ * @property {Object} raw          stored settings for the edit modal (minutes, bands, guards)
+ * @property {boolean} probe       the probe is reporting (fresh), whatever the value
+ * @property {number} moisture     %VWC, 0 when disabled or unread
+ * @property {number} temp         °F, 0 when unread
+ * @property {?number} ec          µS/cm, or null
+ * @property {number} lo           moisture band low (40 without a rule)
+ * @property {number} hi           moisture band high (70 without a rule)
+ * @property {string} lastWater    'HH:MM' of the last pump run, or '—'
+ * @property {string} lastWaterDate 'MM/DD/YY' of the last pump run, or ''
+ * @property {string} usage        last pump run length, '4.5 min' or '—'
+ * @property {string} status       one of SHELF in common/status.js
+ * @property {string} stripe       category colour
+ */
+
+/** @returns {Shelf[]} */
+export function buildShelves({ zonesResp, sensorsResp, rules, maintenance }) {
   const engine = zonesResp.engine || {};
   const activeZone = engine.active_cycle ? engine.active_cycle.zone_key : null;
-  // live-edit (ebb-flow): the active cycle's fine-grained phase, so the fill
-  // (pump on) and drain-back (pump off, valve open) phases read distinctly.
+  // The active cycle's fine-grained phase, so the fill (pump on) and the
+  // drain-back (pump off, valve open) read distinctly.
   const activeState = engine.active_cycle ? engine.active_cycle.state : null;
   const queuedZones = new Set((engine.queue || []).map((q) => q.zone_key));
-  // Queue detail (Austin, 2026-11-13): a shelf waiting behind another's cycle
-  // shows as Queued with a Cancel on its detail screen — yesterday a request
-  // queued by accident could not be undone from the panel.
+  // A shelf waiting behind another's cycle shows as Queued, with a Cancel on
+  // its detail screen, so a request queued by accident can be taken back.
   const queueInfo = {};
   (engine.queue || []).forEach((q, idx) => {
     queueInfo[q.zone_key] = {
@@ -76,13 +110,13 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
       behind: idx === 0 ? (engine.active_cycle ? engine.active_cycle.zone_key : null) : (engine.queue[idx - 1].zone_key),
     };
   });
-  // Post-drain purges the engine has armed (valve re-open, pump off) — shown
-  // so a hand purge isn't fired on a shelf that is about to purge itself.
+  // Post-drain purges the engine has armed (valve re-open, pump off), shown
+  // so nobody purges by hand a shelf that is about to purge itself.
   const purgeDueByZone = {};
   for (const p of engine.pending_purges || []) purgeDueByZone[p.zone_key] = { at: p.due_at, seconds: p.seconds };
 
   // Per-shelf root-zone temperature (°F) and substrate EC (µS/cm), keyed by
-  // sensor key — every shelf has its own probe as of the 2026-11-09 build.
+  // sensor key: every shelf has its own probe.
   const tempFByKey = {};
   const ecByKey = {};
   for (const dev of sensorsResp.sensors || []) {
@@ -92,21 +126,14 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
     }
   }
 
-  const fansOn = (relays.relays || []).some((r) => r.channel === FANS_RELAY && r.state === 'on');
-  const lightOn = lighting.relay_state === 'on';
-  const sch = lighting.schedule || {};
-  // Audit 3.10: a manual override is shown wherever the lights are toggled.
-  const lightOverride = lighting.override
-    ? { mode: lighting.override.mode, until: lighting.override.until || null, actor: lighting.override.actor || '' }
-    : null;
-  // Audit 3.2: the active cycle's real phase + duration, for the kiosk label.
+  // The active cycle's real phase and duration, for the kiosk label.
   const cycle = engine.active_cycle
     ? { state: engine.active_cycle.state, duration: engine.active_cycle.duration_seconds || 0 }
     : null;
 
   return (zonesResp.zones || []).map((z, i) => {
-    // Audit 3.8: shelf number + probe keys come from the zone itself, not the
-    // array index — zones may be deleted or renamed.
+    // Shelf number and probe keys come from the zone itself, not the array
+    // index: zones may be deleted or renamed.
     const n = shelfNumber(z.zone_key, i);
     const sensorKey = z.soil_sensor_key || null;
     const cfg = z.config || {};
@@ -116,37 +143,40 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
     const moisture = z.latest ? Math.round(z.latest.moisture) : 0;
     const sensorFresh = z.latest && Date.now() - new Date(z.latest.read_at).getTime() < 5 * 60e3;
 
-    // A shelf with a specimen assigned but disabled is *paused* (manual
-    // override or its assignment is mid-change), distinct from a vacant bay.
-    const assigned = !!cfg.species;
+    // A shelf with a specimen assigned but disabled is paused (a manual
+    // override, or its assignment is mid-change), distinct from a vacant bay.
+    const assigned = Array.isArray(cfg.species_list) && cfg.species_list.some((x) => x && x.name);
 
-    // Moisture judgments (Dry/Monitoring) only apply when the shelf actually
-    // has a probe reporting — a probe-less shelf is not "dry", it's unmetered.
-    let status = 'Healthy';
-    if (!z.enabled) status = assigned ? 'Disabled' : 'Inactive';
-    else if (z.zone_key === activeZone) status = activeState === 'draining' ? 'Draining' : 'Watering';
-    else if (z.soil_sensor_key && !sensorFresh) status = 'Sensor Fault';
-    else if (rule && z.soil_sensor_key && sensorFresh && moisture < lo) status = 'Dry';
-    else if (rule && z.soil_sensor_key && sensorFresh && moisture < lo + 3) status = 'Monitoring';
-    else if (queuedZones.has(z.zone_key)) status = 'Queued';
+    // Moisture judgments (Dry, Monitoring) apply only when the shelf has a
+    // probe reporting: a probe-less shelf is unmetered, not dry.
+    let status = SHELF.HEALTHY;
+    if (!z.enabled) status = assigned ? SHELF.DISABLED : SHELF.INACTIVE;
+    else if (z.zone_key === activeZone) status = activeState === 'draining' ? SHELF.DRAINING : SHELF.WATERING;
+    else if (z.soil_sensor_key && !sensorFresh) status = SHELF.SENSOR_FAULT;
+    else if (rule && z.soil_sensor_key && sensorFresh && moisture < lo) status = SHELF.DRY;
+    else if (rule && z.soil_sensor_key && sensorFresh && moisture < lo + 3) status = SHELF.MONITORING;
+    else if (queuedZones.has(z.zone_key)) status = SHELF.QUEUED;
 
-    // change 2 (maintenance): while maintenance mode is on, calm the per-shelf
-    // moisture/probe alarms (pulling probes or moving trays shouldn't raise
-    // Sensor Fault / Dry / Monitoring). The readings still display; only the
-    // alarm is suppressed. Watering/Disabled/Inactive are left untouched.
-    if (maintenance && (status === 'Sensor Fault' || status === 'Dry' || status === 'Monitoring')) {
-      status = 'Maintenance';
-    }
+    // In maintenance mode the per-shelf moisture and probe alarms are calmed
+    // (pulling probes or moving trays must not raise Sensor Fault, Dry or
+    // Monitoring). The readings still display; only the alarm is suppressed.
+    if (maintenance && ALARM_STATUSES.has(status)) status = SHELF.MAINTENANCE;
 
-    // 2026-11-17: "Last Water" is the last cycle that ran the pump. last_cycle
-    // may be a drain, a purge or a refused attempt, which read "0 min" / "—".
+    // "Last Water" is the last cycle that ran the pump. last_cycle may be a
+    // drain, a purge or a refused attempt, which would read "0 min" or "—".
     const last = z.last_watering || null;
-    const species1 = cfg.species || (z.enabled ? z.name : 'Unassigned');
-    const species = cfg.species2 ? `${species1} + ${cfg.species2}` : species1;
-    const tag1 = (cfg.species_latin || (z.enabled ? '' : 'EMPTY BAY')).toUpperCase();
-    const tag = cfg.species2_latin ? `${tag1} · ${cfg.species2_latin.toUpperCase()}` : tag1;
-    // Latin names as written (italicised by the UIs, after the common name).
-    const latin = [cfg.species_latin, cfg.species2_latin].filter(Boolean).join(' · ');
+    // A shelf lists any number of species. species/tag/latin show the first
+    // two (the touch panel has room for only those); the website and phone
+    // show the rest behind "+ N others".
+    const speciesList = (Array.isArray(cfg.species_list) ? cfg.species_list : [])
+      .filter((x) => x && x.name).map((x) => ({ name: x.name, latin: x.latin || '' }));
+    const [first, second] = speciesList;
+    const species1 = first ? first.name : (z.enabled ? z.name : 'Unassigned');
+    const species = second ? `${species1} + ${second.name}` : species1;
+    const tag1 = ((first && first.latin) || (z.enabled ? '' : 'EMPTY BAY')).toUpperCase();
+    const tag = second && second.latin ? `${tag1} · ${second.latin.toUpperCase()}` : tag1;
+    // Latin names as written (the UIs italicise them after the common name).
+    const latin = [first && first.latin, second && second.latin].filter(Boolean).join(' · ');
     const cat = (cfg.species_category || '').toLowerCase();
 
     return {
@@ -154,69 +184,52 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
       zoneKey: z.zone_key,
       sensorKey,
       active: z.enabled,
-      // Audit 3.2/3.4: this shelf's live cycle phase (null when idle).
       cycle: z.zone_key === activeZone ? cycle : null,
-      // Queue position/kind while this shelf waits its turn (null otherwise).
       queued: queueInfo[z.zone_key] ? {
         ...queueInfo[z.zone_key],
         behind: queueInfo[z.zone_key].behind ? shelfNumber(queueInfo[z.zone_key].behind, -1) : null,
       } : null,
-      // Armed post-drain purge for this shelf: { at: ISO, seconds } or null.
       purgeDue: purgeDueByZone[z.zone_key] || null,
-      // Audit 3.11: whether a moisture rule exists — without one there is no
-      // target band to draw ("Target · not set").
       hasRule: !!rule,
-      // change 2: a paused shelf (assigned but disabled) vs a vacant bay.
       assigned,
       species,
       tag,
       latin,
-      // change 3 (species profiles): monitoring-only happy-band ranges + the
-      // applied-profile linkage, surfaced for the gauges, adherence tracking,
-      // and the edit/save-profile flow.
+      // Monitoring-only EC and temperature bands, and the applied profile.
       ecBand: (cfg.ec_min != null && cfg.ec_max != null) ? [cfg.ec_min, cfg.ec_max] : null,
       tempBand: (cfg.temp_min_f != null && cfg.temp_max_f != null) ? [cfg.temp_min_f, cfg.temp_max_f] : null,
       speciesId: cfg.species_id || '',
       profileId: cfg.profile_id || 0,
       profileName: cfg.profile_name || '',
       stage: cfg.stage || '',
-      // Raw fields for the quick-edit modal (display strings above are joined).
+      speciesList,
+      speciesMore: speciesList.slice(2),
+      // Stored settings for the edit modal (the display strings above are joined).
       raw: {
-        species1: cfg.species || '',
-        species2: cfg.species2 || '',
+        speciesList,
         durMin: rule ? Math.max(1, Math.round(rule.run_duration_seconds / 60)) : 0,
-        // live-edit (ebb-flow): drain-back time (valve holds open), minutes.
+        // Drain-back time (valve holds open after the pump stops), minutes.
         drainMin: Math.max(0, Math.round((cfg.drain_seconds ?? 300) / 60)),
-        // Post-drain purge (2026-11-11): minutes after the drain, seconds open.
+        // Post-drain purge: minutes after the drain, seconds open.
         purgeAfterMin: Math.max(0, Math.round((cfg.purge_delay_seconds ?? 0) / 60)),
         purgeSec: Math.max(0, Math.round(cfg.purge_seconds ?? 0)),
-        // change 3: EC/temp target ranges for the edit modal (happy band).
         ecLo: cfg.ec_min ?? null, ecHi: cfg.ec_max ?? null,
         tempLo: cfg.temp_min_f ?? null, tempHi: cfg.temp_max_f ?? null,
         speciesId: cfg.species_id || '', profileId: cfg.profile_id || 0, stage: cfg.stage || '',
-        // change 3: moisture guards (for round-tripping a shelf → saved profile).
-        coolMin: rule ? rule.minimum_interval_minutes : null,
+        // Moisture guards, so a shelf round-trips into a saved profile.
+        minIntervalMin: rule ? rule.minimum_interval_minutes : null,
         maxCycles: rule ? rule.max_cycles_per_day : null,
       },
-      // A probe is "present" when its sensor is reporting, regardless of the
-      // value — a probe in air legitimately reads 0.0 %VWC (bring-up 2026-11-09).
+      // A probe is present when its sensor is reporting, whatever the value:
+      // a probe in air legitimately reads 0.0 %VWC.
       probe: !!(z.enabled && z.soil_sensor_key && sensorFresh),
       moisture: z.enabled ? moisture : 0,
       temp: z.enabled ? (tempFByKey[siblingKey(sensorKey, 'temperature')] ?? 0) : 0,
       ec: z.enabled ? (ecByKey[siblingKey(sensorKey, 'ec')] ?? null) : null,
       lo: lo || 40,
       hi: hi || 70,
-      light: lightOn,
-      lightOverride,
-      on: sch.on_time || '—',
-      off: sch.off_time || '—',
-      fan: fansOn,
-      lastWater: last ? fmtClock(new Date(last.started_at)) : '—',
-      lastWaterDate: last ? (() => {
-        const d = new Date(last.started_at);
-        const p = (v) => String(v).padStart(2, '0');
-        return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${String(d.getFullYear()).slice(2)}`;
-      })() : '',
+      lastWater: last ? fmtClock(last.started_at) || '—' : '—',
+      lastWaterDate: last ? fmtDate(last.started_at) : '',
       usage: last && last.actual_duration_seconds != null
         ? `${Math.round((last.actual_duration_seconds / 60) * 10) / 10} min`
         : '—',
@@ -226,70 +239,109 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
   });
 }
 
-export function buildRackStatus({ health, safety, zonesResp, maintenance }) {
-  if (safety.emergency_stop && safety.emergency_stop.active) return 'Fault';
-  if (health.status !== 'ok') return 'Fault';
-  if (zonesResp.engine && zonesResp.engine.active_cycle) {
-    // live-edit (ebb-flow): distinguish the drain-back phase in the rack header.
-    // A cycle in progress (e.g. a manual water during maintenance) still reads
-    // as Watering/Draining; the maintenance banner shows the mode separately.
-    return zonesResp.engine.active_cycle.state === 'draining' ? 'Draining' : 'Watering';
-  }
-  // Audit 3.11: a safety lockout means Water Now is guaranteed to 409 — say
-  // so in the header instead of "Operational".
-  if (buildLockouts(safety).length) return 'Locked Out';
-  // change 2 (maintenance): the rack header reads Maintenance while suspended,
-  // unless a safety fault or an active cycle takes precedence above.
-  if (maintenance) return 'Maintenance';
-  return 'Operational';
+// An active manual override on the lighting or fan scheduler, or null.
+function buildOverride(o) {
+  return o
+    ? { mode: o.mode, until: o.until || null, actor: o.actor || '', since: o.since || null }
+    : null;
 }
 
-// Audit 3.11: active safety lockout keys (e.g. "pump_max_runtime",
-// "reservoir_low"), shown in the rack header / dashboard status cell.
+/**
+ * Rack-wide lights and fans: one relay each, one schedule each, at most one
+ * manual override each, and the pump relay as the board reads it back. Fans
+ * read /fans/status when the daemon has it and fall back to the relay
+ * readback.
+ *
+ * @typedef {Object} Override
+ * @property {'on'|'off'} mode
+ * @property {?string} until   when it lapses back to the schedule, or null (held)
+ * @property {string} actor
+ * @property {?string} since
+ *
+ * @typedef {Object} Rack
+ * @property {boolean} lightOn
+ * @property {?Override} lightOverride
+ * @property {{on:string, off:string}} lightSchedule  'HH:MM' or '—'
+ * @property {boolean} fanOn
+ * @property {?Override} fanOverride
+ * @property {boolean} pumpOn
+ *
+ * @returns {Rack}
+ */
+export function buildRackLighting({ lighting, fans, relays }) {
+  const sch = (lighting && lighting.schedule) || {};
+  const relayOn = (ch) => ((relays && relays.relays) || []).some((r) => r.channel === ch && r.state === 'on');
+  return {
+    lightOn: !!lighting && lighting.relay_state === 'on',
+    lightOverride: buildOverride(lighting && lighting.override),
+    lightSchedule: { on: sch.on_time || '—', off: sch.off_time || '—' },
+    fanOn: fans ? fans.relay_state === 'on' : relayOn(FANS_RELAY),
+    fanOverride: buildOverride(fans && fans.override),
+    pumpOn: relayOn(PUMP_RELAY),
+  };
+}
+
+export function buildRackStatus({ health, safety, zonesResp, maintenance }) {
+  if (safety.emergency_stop && safety.emergency_stop.active) return RACK.FAULT;
+  if (health.status !== 'ok') return RACK.FAULT;
+  if (zonesResp.engine && zonesResp.engine.active_cycle) {
+    // A cycle in progress (a manual water during maintenance, say) still
+    // reads Watering or Draining; the maintenance banner shows the mode.
+    return zonesResp.engine.active_cycle.state === 'draining' ? RACK.DRAINING : RACK.WATERING;
+  }
+  // A safety lockout means Water Now is guaranteed to be refused: say so in
+  // the header instead of "Operational".
+  if (buildLockouts(safety).length) return RACK.LOCKED_OUT;
+  // Maintenance shows unless a fault or an active cycle takes precedence.
+  if (maintenance) return RACK.MAINTENANCE;
+  return RACK.OPERATIONAL;
+}
+
+// Active safety lockout keys (e.g. "pump_max_runtime", "reservoir_low").
 export function buildLockouts(safety) {
   return ((safety && safety.lockouts) || []).map((l) => l.key || String(l)).filter(Boolean);
 }
 
-// change 2 (maintenance): read the maintenance switch from GET /settings.
-// The settings endpoint returns each value as raw JSON, which arrives here
-// already parsed; tolerate a stringified value too.
-export function buildMaintenance(settingsResp) {
-  const m = settingsResp && settingsResp.settings ? settingsResp.settings.maintenance : null;
-  if (m == null) return false;
-  try {
-    const obj = typeof m === 'string' ? JSON.parse(m) : m;
-    return !!(obj && obj.active);
-  } catch {
-    return false;
-  }
+// Lockouts latched until a person resets them (automatic ones clear
+// themselves).
+export function buildLatched(safety) {
+  return ((safety && safety.lockouts) || []).filter((l) => l && l.auto === false).map((l) => l.key);
 }
 
-// Watering automation switch + optional morning window from the "automation"
-// setting (2026-11-10). A missing/malformed value reads as off, like the daemon.
-export function buildAutomation(settingsResp) {
-  const a = settingsResp && settingsResp.settings ? settingsResp.settings.automation : null;
-  if (a == null) return { enabled: false, window: null };
-  try {
-    const obj = typeof a === 'string' ? JSON.parse(a) : a;
-    const w = obj && obj.watering_window && obj.watering_window.start && obj.watering_window.end
-      ? { start: obj.watering_window.start, end: obj.watering_window.end } : null;
-    return { enabled: !!(obj && obj.enabled), window: w };
-  } catch {
-    return { enabled: false, window: null };
+// The reservoir cutoff as the safety supervisor reports it. 0 is a real
+// value (the daemon allows it); only a missing one falls back to the default.
+export function buildReservoirCutoff(safety) {
+  const v = safety && safety.reservoir ? safety.reservoir.min_level : null;
+  return v ?? RESERVOIR_CUTOFF_DEFAULT;
+}
+
+// The person who asked for a control action: the "user" detail (a username,
+// or "Rack Console" for the kiosk). '' when nobody asked or the reader is not
+// signed in. /events sends the details as a JSON string, the stream as an
+// object.
+export function eventUser(e) {
+  let d = e.details || null;
+  if (!d && e.details_json) {
+    try { d = JSON.parse(e.details_json); } catch { d = null; }
   }
+  return d && typeof d.user === 'string' ? d.user : '';
 }
 
 export function buildLog(eventsResp) {
-  return (eventsResp.events || []).map((e) => ({
-    ts: fmtTs(e.occurred_at),
-    ev: e.message,
-    em: (e.event_type || '').replace(/_/g, ' ').toUpperCase() + (e.actor ? ' · ' + e.actor.toUpperCase() : ''),
-    sev: eventColor(e),
-  }));
+  return (eventsResp.events || []).map((e) => {
+    const user = eventUser(e);
+    return {
+      ts: fmtStamp(e.occurred_at),
+      ev: e.message,
+      em: (e.event_type || '').replace(/_/g, ' ').toUpperCase() + (e.actor ? ' · ' + e.actor.toUpperCase() : '')
+        + (user ? ' · BY ' + user.toUpperCase() : ''),
+      sev: eventColor(e),
+    };
+  });
 }
 
-// Audit 3.9: the reservoir percentage is only trusted while its level
-// measurement is fresh (< 5 min). A stale/absent probe reports online:false so
+// The reservoir percentage is trusted only while its level measurement is
+// fresh (under 5 minutes). A stale or absent probe reports online:false, so
 // the surfaces draw "— %" and "sensor offline" instead of a confident number.
 export const RESERVOIR_STALE_MS = 5 * 60e3;
 export function buildReservoir(sensorsResp, now = Date.now()) {
@@ -302,28 +354,34 @@ export function buildReservoir(sensorsResp, now = Date.now()) {
       return {
         pct: fresh ? Math.max(0, Math.min(100, Math.round(m.value))) : 0,
         online: fresh,
-        readAt: Number.isFinite(readAt) ? fmtClock(new Date(readAt)) : '—',
       };
     }
   }
-  return { pct: 0, online: false, readAt: '—' };
+  return { pct: 0, online: false };
 }
 
-// Map the backend species register onto the AssignModal's catalog shape.
+// The backend species register in the shape the assign modal and the batch
+// form read.
 export function buildSpeciesCatalog(speciesResp) {
-  return (speciesResp.species || []).map((s) => ({
-    id: s.id, // change 3: carry the botanical ID so profiles can key off it
-    species: s.common_name,
-    tag: s.latin_name.toUpperCase(),
-    latin: s.latin_name,
-    hab: s.category.charAt(0).toUpperCase() + s.category.slice(1) +
-      ' · ' + s.method + ' · difficulty ' + s.difficulty + '/5',
-    category: s.category,
-    lo: 40, hi: 70, temp: 75, onH: 6, offH: 19, fan: 1,
-    // change 3: default happy-band ranges (monitoring only) until a profile
-    // or manual entry overrides them. EC in µS/cm — propagation cuttings/
-    // seedlings generally want a low-salts substrate (~500–1500).
-    ecLo: 500, ecHi: 1500, tempLo: 68, tempHi: 78,
-    stripe: CAT_STRIPE[s.category] || 'var(--sage)',
-  }));
+  // Latin name, category and method may be empty in the register.
+  return (speciesResp.species || []).map((s) => {
+    const latin = s.latin_name || '';
+    const cat = s.category || '';
+    return {
+      // The botanical ID, which species profiles key off.
+      id: s.id,
+      species: s.common_name,
+      tag: latin.toUpperCase(),
+      latin,
+      hab: [cat.charAt(0).toUpperCase() + cat.slice(1), s.method || '', s.difficulty ? 'difficulty ' + s.difficulty + '/5' : '']
+        .filter(Boolean).join(' · '),
+      category: cat,
+      lo: 40, hi: 70,
+      // Default monitoring bands until a profile or manual entry overrides
+      // them. EC in µS/cm: cuttings and seedlings generally want a low-salts
+      // substrate (about 500–1500).
+      ecLo: 500, ecHi: 1500, tempLo: 68, tempHi: 78,
+      stripe: CAT_STRIPE[cat] || 'var(--sage)',
+    };
+  });
 }

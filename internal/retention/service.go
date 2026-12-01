@@ -12,7 +12,7 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -20,7 +20,7 @@ type Config struct {
 	RawDays int `json:"raw_days"`
 }
 
-// 180 days raw (Austin, 2026-11-11): the rack is an R&D bench and the first
+// 180 days raw: the rack is an R&D bench and the first
 // season's dry-down curves are the data; hourly aggregates are kept forever
 // regardless. ~11 measurements every 10 s ≈ 95k rows/day, ≈ 17M rows at
 // 180 days — a few hundred MB of SQLite on the Piconium's NVMe.
@@ -30,21 +30,28 @@ type Service struct {
 	aggregates *storage.AggregateRepo
 	readings   *storage.ReadingRepo
 	settings   *storage.SettingsRepo
-	events     *logging.EventLogger
+	events     *eventlog.Logger
 	log        zerolog.Logger
 
 	aggregateEvery time.Duration
 	pruneEvery     time.Duration
 }
 
-func NewService(aggregates *storage.AggregateRepo, readings *storage.ReadingRepo,
-	settings *storage.SettingsRepo, events *logging.EventLogger, log zerolog.Logger) *Service {
+type Deps struct {
+	Aggregates *storage.AggregateRepo
+	Readings   *storage.ReadingRepo
+	Settings   *storage.SettingsRepo
+	Events     *eventlog.Logger
+	Log        zerolog.Logger
+}
+
+func NewService(d Deps) *Service {
 	return &Service{
-		aggregates:     aggregates,
-		readings:       readings,
-		settings:       settings,
-		events:         events,
-		log:            log,
+		aggregates:     d.Aggregates,
+		readings:       d.Readings,
+		settings:       d.Settings,
+		events:         d.Events,
+		log:            d.Log,
 		aggregateEvery: 5 * time.Minute,
 		pruneEvery:     24 * time.Hour,
 	}

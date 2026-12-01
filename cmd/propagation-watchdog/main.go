@@ -62,8 +62,7 @@ func main() {
 // alive — the service is up and surfacing the problem; restarting would not
 // help. A relay controller that stays unreachable is different: the relays
 // hold their last state and nothing can switch the pump off, so after three
-// consecutive bad readings the restart → seize → force-off ladder runs
-// (audit 2026-11-10, 2.2a).
+// consecutive bad readings the restart → seize → force-off ladder runs.
 func checkHealth(client *http.Client, url string, relays *watchdog.RelayMonitor) bool {
 	resp, err := client.Get(url)
 	if err != nil {
@@ -95,7 +94,7 @@ func checkHealth(client *http.Client, url string, relays *watchdog.RelayMonitor)
 }
 
 // forceSafeState opens the Numato directly and turns off every channel in
-// devices.SafeOffChannels (valves 1-3, fans 4, spares 5-6, pump 7 — the
+// devices.SafeOffChannels() (valves 1-3, fans 4, spares 5-6, pump 7 — the
 // as-built map). Lights (8) are left alone — a dead controller is no reason
 // to dark the plants.
 func forceSafeState(port string) {
@@ -115,7 +114,7 @@ func forceSafeState(port string) {
 		return
 	}
 	defer ctrl.Close()
-	for _, ch := range devices.SafeOffChannels {
+	for _, ch := range devices.SafeOffChannels() {
 		if err := ctrl.SetChannel(ctx, ch, relay.Off); err != nil {
 			logf("relay %d off failed: %v", ch, err)
 		} else {

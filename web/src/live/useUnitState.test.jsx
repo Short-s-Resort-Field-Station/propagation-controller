@@ -1,8 +1,9 @@
-// Hook tests — audit 3.1 (rejections become a toast), 3.5 (timeouts are
-// attached, in-flight guard), and the per-shelf zone-key routing (3.8).
+// Hook tests: rejections become a toast, timeouts are attached, every shelf
+// action routes by zone key, overrides lapse, and assign writes both the zone
+// and its moisture rule.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act, waitFor } from '@testing-library/react';
-import { useUnitState, TOAST_MS } from './useUnitState.js';
+import { useUnitState, TOAST_MS, MANUAL_OVERRIDE_MIN } from './useUnitState.js';
 import { BASE } from './api.js';
 
 const NOW = Date.now();
@@ -13,7 +14,7 @@ const GETS = {
   '/irrigation/zones': {
     zones: [{
       zone_key: 'zone_3', name: 'Shelf 3', enabled: true, soil_sensor_key: 'soil_zone_3_moisture',
-      config: { species: 'Possumhaw Holly' }, latest: { moisture: 41, read_at: iso(2e3) },
+      config: { species_list: [{ name: 'Possumhaw Holly' }] }, latest: { moisture: 41, read_at: iso(2e3) },
     }],
     engine: { active_cycle: null, queue: [] },
   },
@@ -24,7 +25,7 @@ const GETS = {
   '/safety/status': { emergency_stop: { active: false }, lockouts: [] },
   '/settings': { settings: { automation: { enabled: true, watering_window: { start: '07:45', end: '11:00' } } } },
   '/fans/status': { state: 'manual_on', relay_state: 'on', override: { mode: 'on', until: null, actor: 'manual_touch', since: '2026-11-18T01:13:24Z' } },
-  '/species': { species: [] },
+  '/species': { species: [{ id: 'ILDE', common_name: 'Possumhaw Holly', latin_name: 'Ilex decidua', category: 'shrub', method: 'cuttings' }] },
   '/irrigation/zones/zone_3/moisture-control': { trigger_below: 45, recovered_above: 60, run_duration_seconds: 300 },
 };
 
@@ -60,7 +61,7 @@ describe('useUnitState', () => {
     expect(state.reservoirOnline).toBe(true);
     expect(state.lastSync).toMatch(/^\d\d:\d\d$/);
     expect(state.connection).toBe('online');
-    expect(state.pumpOn).toBe(false);
+    expect(state.rack.pumpOn).toBe(false);
     expect(state.toast).toBeNull();
     const gets = calls.filter((c) => !c.opts.method || c.opts.method === 'GET');
     expect(gets.length).toBeGreaterThan(0);
@@ -76,7 +77,7 @@ describe('useUnitState', () => {
     await waitFor(() => expect(result.current[0].ready).toBe(true));
 
     let ok;
-    await act(async () => { ok = await result.current[1].water(result.current[0].shelves[0]); });
+    await act(async () => { ok = await result.current[1].water(result.current[0].shelves[0].zoneKey); });
     expect(ok).toBe(false);
     expect(result.current[0].toast).toBeTruthy();
     expect(result.current[0].toast.text).toContain('pump is locked out');
@@ -89,18 +90,22 @@ describe('useUnitState', () => {
   });
 
   it('clears the toast after TOAST_MS and on dismiss', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     installFetch((path) => (path.endsWith('/drain') ? json(409, { error: 'zone already running' }) : json(200, {})));
     const { result } = renderHook(() => useUnitState('manual_web'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
-    await act(async () => { await result.current[1].drain(result.current[0].shelves[0]); });
+    await act(async () => { await result.current[1].drain(result.current[0].shelves[0].zoneKey); });
     expect(result.current[0].toast.text).toContain('already running');
     act(() => { result.current[1].dismissToast(); });
     expect(result.current[0].toast).toBeNull();
 
-    await act(async () => { await result.current[1].drain(result.current[0].shelves[0]); });
+    await act(async () => { await result.current[1].drain(result.current[0].shelves[0].zoneKey); });
     expect(result.current[0].toast).toBeTruthy();
-    await waitFor(() => expect(result.current[0].toast).toBeNull(), { timeout: TOAST_MS + 2000 });
-  }, 10000);
+    act(() => { vi.advanceTimersByTime(TOAST_MS - 100); });
+    expect(result.current[0].toast).toBeTruthy();
+    act(() => { vi.advanceTimersByTime(200); });
+    expect(result.current[0].toast).toBeNull();
+  });
 
   it('a successful command resolves true and refreshes without a toast', async () => {
     installFetch(() => json(200, { accepted: true }));
@@ -108,22 +113,23 @@ describe('useUnitState', () => {
     await waitFor(() => expect(result.current[0].ready).toBe(true));
     const before = calls.length;
     let ok;
-    await act(async () => { ok = await result.current[1].stop(result.current[0].shelves[0]); });
+    await act(async () => { ok = await result.current[1].stop(result.current[0].shelves[0].zoneKey); });
     expect(ok).toBe(true);
     expect(result.current[0].toast).toBeNull();
     expect(calls.find((c, i) => i >= before && c.path === '/irrigation/zones/zone_3/stop')).toBeTruthy();
     expect(calls.filter((c, i) => i >= before && c.path === '/health').length).toBeGreaterThan(0);
   });
 
-  it('dashboard lighting override carries expires_minutes; auto clears it', async () => {
+  it('a manual light override lapses after two hours from any screen; auto clears it', async () => {
     installFetch(() => json(200, {}));
-    const { result } = renderHook(() => useUnitState('manual_web'));
+    const { result } = renderHook(() => useUnitState('manual_touch'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
-    await act(async () => { await result.current[1].lights(true, { expiresMinutes: 120 }); });
+    expect(MANUAL_OVERRIDE_MIN).toBe(120);
+    await act(async () => { await result.current[1].lights('on'); });
     const on = calls.find((c) => c.path === '/lighting/on');
-    expect(JSON.parse(on.opts.body)).toEqual({ actor: 'manual_web', expires_minutes: 120 });
-    await act(async () => { await result.current[1].lights(false); });
-    expect(JSON.parse(calls.find((c) => c.path === '/lighting/off').opts.body)).toEqual({ actor: 'manual_web' });
+    expect(JSON.parse(on.opts.body)).toEqual({ actor: 'manual_touch', expires_minutes: 120 });
+    await act(async () => { await result.current[1].lights('off', { expiresMinutes: 0 }); });
+    expect(JSON.parse(calls.find((c) => c.path === '/lighting/off').opts.body)).toEqual({ actor: 'manual_touch' });
     await act(async () => { await result.current[1].lights('auto'); });
     expect(calls.find((c) => c.path === '/lighting/auto')).toBeTruthy();
   });
@@ -132,7 +138,7 @@ describe('useUnitState', () => {
     installFetch(() => json(200, {}));
     const { result } = renderHook(() => useUnitState('manual_touch'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
-    await act(async () => { await result.current[1].setShelfEnabled('03', false); });
+    await act(async () => { await result.current[1].setShelfEnabled('zone_3', false); });
     const patch = calls.find((c) => c.opts.method === 'PATCH');
     expect(patch.path).toBe('/irrigation/zones/zone_3');
     expect(JSON.parse(patch.opts.body)).toEqual({ enabled: false });
@@ -150,18 +156,18 @@ describe('useUnitState', () => {
     expect(result.current[0].lastSync).toBe(sync);
   });
 
-  // 2026-11-10: fans ride their own scheduler; a manual toggle is a timed
-  // override via /fans/{on,off}, 'auto' clears it; automation + window are
-  // read from settings.
+  // Fans ride their own scheduler; a manual toggle is a timed override via
+  // /fans/{on,off}, 'auto' clears it; automation and its window are read
+  // from settings.
   it('reads fan override + automation, and toggles fans through /fans', async () => {
     installFetch((path) => json(200, { state: 'off', relay_state: 'off' }));
     const { result } = renderHook(() => useUnitState('manual_web'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
     const [state, actions] = result.current;
-    expect(state.fanOn).toBe(true);
-    expect(state.fanOverride).toEqual({ mode: 'on', until: null, actor: 'manual_touch', since: '2026-11-18T01:13:24Z' });
+    expect(state.rack.fanOn).toBe(true);
+    expect(state.rack.fanOverride).toEqual({ mode: 'on', until: null, actor: 'manual_touch', since: '2026-11-18T01:13:24Z' });
     expect(state.automation).toEqual({ enabled: true, window: { start: '07:45', end: '11:00' } });
-    await act(async () => { await actions.fans(false); });
+    await act(async () => { await actions.fans('off'); });
     const off = calls.find((c) => c.path === '/fans/off');
     expect(off).toBeTruthy();
     expect(JSON.parse(off.opts.body)).toMatchObject({ actor: 'manual_web', expires_minutes: 120 });
@@ -173,13 +179,13 @@ describe('useUnitState', () => {
   });
 });
 
-describe('purge (2026-11-13)', () => {
+describe('purge', () => {
   it('posts a hand purge to the drain endpoint with purge:true, attributed to the surface', async () => {
     installFetch(() => json(202, { status: 'started', purge: true }));
     const { result } = renderHook(() => useUnitState('manual_touch'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
     let ok;
-    await act(async () => { ok = await result.current[1].purge(result.current[0].shelves[0]); });
+    await act(async () => { ok = await result.current[1].purge(result.current[0].shelves[0].zoneKey); });
     expect(ok).toBe(true);
     const call = calls.find((c) => c.path === '/irrigation/zones/zone_3/drain' && c.opts.method === 'POST');
     expect(call).toBeTruthy();
@@ -190,8 +196,109 @@ describe('purge (2026-11-13)', () => {
     const { result } = renderHook(() => useUnitState('manual_touch'));
     await waitFor(() => expect(result.current[0].ready).toBe(true));
     let ok;
-    await act(async () => { ok = await result.current[1].purge(result.current[0].shelves[0]); });
+    await act(async () => { ok = await result.current[1].purge(result.current[0].shelves[0].zoneKey); });
     expect(ok).toBe(false);
     expect(result.current[0].toast.text).toMatch(/Purge: purge is off/);
+  });
+});
+
+describe('species register', () => {
+  it('holds the catalog in state and keeps asking until /species answers', async () => {
+    let speciesUp = false;
+    installFetch(() => json(200, {}));
+    const base = global.fetch;
+    global.fetch = vi.fn((url, opts) => (url.endsWith('/species') && !speciesUp ? json(503, { error: 'busy' }) : base(url, opts)));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    expect(result.current[0].species).toEqual([]);
+    speciesUp = true;
+    await act(async () => { await result.current[1].refresh(); });
+    await waitFor(() => expect(result.current[0].species).toHaveLength(1));
+    expect(result.current[0].species[0]).toMatchObject({ id: 'ILDE', species: 'Possumhaw Holly', tag: 'ILEX DECIDUA' });
+  });
+});
+
+describe('assign', () => {
+  const fields = {
+    speciesList: [{ name: 'Possumhaw Holly', latin: 'ILEX DECIDUA' }],
+    lo: 40, hi: 60, durMin: 7, drainMin: 3, purgeAfterMin: 30, purgeSec: 45,
+    ecLo: null, ecHi: null, tempLo: 68, tempHi: 78,
+    minIntervalMin: null, maxCycles: null,
+    speciesId: 'ILDE', profileId: 0, profileName: '', stage: 'Cuttings',
+  };
+
+  it('patches the zone and merges the moisture rule with the stored one', async () => {
+    installFetch(() => json(200, {}));
+    GETS['/irrigation/zones/zone_3/moisture-control'] = { trigger_below: 45, recovered_above: 60, run_duration_seconds: 300,
+      enabled: false, sensor_key: 'probe_x', minimum_interval_minutes: 90, max_cycles_per_day: 2, sensor_offline_behavior: 'skip' };
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
+    expect(ok).toBe(true);
+    const patch = calls.find((c) => c.opts.method === 'PATCH' && c.path === '/irrigation/zones/zone_3');
+    expect(JSON.parse(patch.opts.body)).toEqual({
+      species_list: fields.speciesList, enabled: true,
+      drain_seconds: 180, purge_delay_seconds: 1800, purge_seconds: 45,
+      ec_min: 0, ec_max: 0, temp_min_f: 68, temp_max_f: 78,
+      species_id: 'ILDE', profile_id: 0, profile_name: '', stage: 'Cuttings',
+    });
+    const put = calls.find((c) => c.opts.method === 'PUT' && c.path === '/irrigation/zones/zone_3/moisture-control');
+    expect(JSON.parse(put.opts.body)).toEqual({
+      enabled: false, sensor_key: 'probe_x', trigger_below: 40, recovered_above: 60, run_duration_seconds: 420,
+      minimum_interval_minutes: 90, max_cycles_per_day: 2, sensor_offline_behavior: 'skip',
+    });
+    GETS['/irrigation/zones/zone_3/moisture-control'] = { trigger_below: 45, recovered_above: 60, run_duration_seconds: 300 };
+  });
+
+  it('keeps the assignment when the rule write is refused, and says so', async () => {
+    installFetch((path, opts) => (opts.method === 'PUT' && path.endsWith('/moisture-control')
+      ? json(422, { error: 'trigger_below out of range' }) : json(200, {})));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
+    expect(ok).toBe(true);
+    expect(result.current[0].toast.text).toBe('Moisture rule: trigger_below out of range');
+  });
+
+  it('does not write the rule when the stored rule cannot be read', async () => {
+    installFetch(() => json(200, {}));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    const fetchOk = global.fetch;
+    global.fetch = vi.fn((url, opts = {}) => (url.endsWith('/moisture-control') && (!opts.method || opts.method === 'GET')
+      ? json(500, { error: 'database is locked' }) : fetchOk(url, opts)));
+    let ok;
+    await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
+    expect(ok).toBe(true);
+    expect(calls.some((c) => c.opts.method === 'PATCH')).toBe(true);
+    expect(calls.some((c) => c.opts.method === 'PUT' && c.path.endsWith('/moisture-control'))).toBe(false);
+    expect(result.current[0].toast.text).toBe('Moisture rule: database is locked');
+  });
+
+  it('keeps a shelf rule through a failed rule read', async () => {
+    installFetch(() => json(200, {}));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    expect(result.current[0].shelves[0].hasRule).toBe(true);
+    const fetchOk = global.fetch;
+    global.fetch = vi.fn((url, opts) => (url.endsWith('/moisture-control') ? json(500, { error: 'timeout' }) : fetchOk(url, opts)));
+    // assign marks the rules for a re-read; its own read fails too.
+    await act(async () => { await result.current[1].assign('zone_3', fields); });
+    expect(result.current[0].shelves[0].hasRule).toBe(true);
+    expect(result.current[0].shelves[0].lo).toBe(45);
+    expect(result.current[0].shelves[0].status).toBe('Dry');
+  });
+
+  it('resolves false with a toast when the zone write fails', async () => {
+    installFetch((path, opts) => (opts.method === 'PATCH' ? json(403, { error: 'admin only' }) : json(200, {})));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
+    expect(ok).toBe(false);
+    expect(result.current[0].toast.text).toBe('Assign: admin only');
+    expect(calls.some((c) => c.opts.method === 'PUT')).toBe(false);
   });
 });

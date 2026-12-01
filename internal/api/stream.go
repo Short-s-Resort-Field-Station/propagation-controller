@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"propagation-controller/internal/eventlog"
 )
 
 // handleEventStream implements GET /api/v1/events/stream (spec §16, SSE).
@@ -15,7 +17,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming unsupported")
 		return
 	}
-	ch, cancel := s.bus.Subscribe()
+	ch, cancel := s.Bus.Subscribe()
 	defer cancel()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -28,7 +30,7 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
-	anonymous := currentUser(r) == nil
+	anonymous := !signedIn(r)
 
 	for {
 		select {
@@ -39,8 +41,8 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			body := ev.Payload
-			if anonymous && ev.Type == "system_event" {
-				body = redactSystemEvent(body)
+			if anonymous && ev.Type == eventlog.BusSystemEvent {
+				body = s.redactAddonEvent(redactSystemEvent(body))
 			}
 			payload, err := json.Marshal(body)
 			if err != nil {
@@ -56,25 +58,19 @@ func (s *Server) handleEventStream(w http.ResponseWriter, r *http.Request) {
 }
 
 // redactSystemEvent is the stream's twin of redactAccountEvents: the public
-// feed never names an operator.
+// feed never names an operator. It returns a copy; the hub's event is shared.
 func redactSystemEvent(payload any) any {
-	m, ok := payload.(map[string]any)
+	e, ok := payload.(eventlog.SystemEvent)
 	if !ok {
 		return payload
 	}
-	typ, _ := m["event_type"].(string)
-	msg, ok := publicAccountEvents[typ]
-	if !ok {
-		return payload
+	e.Actor = publicActor(e.Actor)
+	e.Details = withoutUser(e.Details)
+	if msg, ok := publicAccountEvents[e.EventType]; ok {
+		e.Message, e.Details = msg, nil
+		if e.Actor != "" {
+			e.Actor = "operator"
+		}
 	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	out["message"] = msg
-	out["details"] = nil
-	if a, _ := m["actor"].(string); a != "" {
-		out["actor"] = "operator"
-	}
-	return out
+	return e
 }

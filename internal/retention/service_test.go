@@ -7,7 +7,7 @@ import (
 
 	"github.com/rs/zerolog"
 
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -22,14 +22,14 @@ func setup(t *testing.T) (*Service, *storage.ReadingRepo, *storage.AggregateRepo
 		t.Fatalf("migrate: %v", err)
 	}
 	devices := storage.NewDeviceRepo(db)
-	devices.Upsert("soil_zone_1", "Soil", "soil_sensor", "generic_modbus", "{}", "simulated")
+	devices.Upsert(storage.Device{DeviceKey: "soil_zone_1", Name: "Soil", Type: "soil_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"})
 	dev, _ := devices.GetByKey("soil_zone_1")
 
 	readings := storage.NewReadingRepo(db)
 	aggregates := storage.NewAggregateRepo(db)
 	settings := storage.NewSettingsRepo(db)
-	events := logging.NewEventLogger(zerolog.Nop(), storage.NewEventRepo(db))
-	svc := NewService(aggregates, readings, settings, events, zerolog.Nop())
+	events := eventlog.New(zerolog.Nop(), storage.NewEventRepo(db), nil)
+	svc := NewService(Deps{Aggregates: aggregates, Readings: readings, Settings: settings, Events: events, Log: zerolog.Nop()})
 	return svc, readings, aggregates, dev.ID
 }
 

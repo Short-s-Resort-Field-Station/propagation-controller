@@ -1,16 +1,14 @@
 import React from 'react';
+import { fmtClock } from '../common/time.js';
 
-// timechart.jsx — the Environmental tab's timeline chart (Austin, 2026-11-11:
-// back to line charts, "more detailed": a real date axis that scales with the
-// window, a min–max band around each trace, the period's peak and low
-// labelled, and a hover readout with the timestamp and every shelf's value).
+// The Environmental tab's timeline chart: a real date axis that scales with
+// the window, a min–max band around each trace, the period's peak and low
+// labelled, and a hover readout with the timestamp and every shelf's value.
 // Points are { t: epoch ms, v: value, lo: bucket min, hi: bucket max }.
 
 const H = 3600e3, D = 24 * H;
-const pad2 = (n) => String(n).padStart(2, '0');
 const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const DOW = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-const fmtClock = (d) => `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 const fmtMD = (d) => `${d.getMonth() + 1}/${d.getDate()}`;
 const fmtMonDay = (d) => `${MON[d.getMonth()]} ${d.getDate()}`;
 
@@ -39,8 +37,8 @@ export function timeTicks(fromMs, toMs) {
   return out;
 }
 
-// Hover timestamp: weekday, date and clock time.
-export function fmtStamp(ms) {
+// Hover timestamp: weekday, date and clock time ('Thu Nov 12 · 14:05').
+function fmtHoverStamp(ms) {
   const d = new Date(ms);
   return `${DOW[d.getDay()]} ${fmtMonDay(d)} · ${fmtClock(d)}`;
 }
@@ -77,8 +75,7 @@ const extremes = (points) => {
 export const mean = (points) => points.reduce((a, p) => a + p.v, 0) / points.length;
 
 // `runs` = waterings of this shelf: { t0, t1, mins, source } — each drawn as
-// a water drop on the baseline where it started (Austin, 2026-11-11: "a
-// symbolic drop of water"), named in the hover readout.
+// a water drop on the baseline where it started, named in the hover readout.
 const DROP = 'M0,-9 C3.6,-4.2 5.6,-1.4 5.6,1.6 A5.6,5.6 0 1 1 -5.6,1.6 C-5.6,-1.4 -3.6,-4.2 0,-9 Z';
 export function TimeChart({ series = [], runs = [], fromMs, toMs, yMin = 0, yMax = 100, fmtY = (v) => v, unit = '', h = 230, bands = true, averages = true }) {
   const wrap = React.useRef(null);
@@ -132,7 +129,7 @@ export function TimeChart({ series = [], runs = [], fromMs, toMs, yMin = 0, yMax
             <path d={DROP} fill="var(--river-deep)" stroke="var(--paper)" strokeWidth="1" opacity={hoverRun === r ? 1 : 0.85}/>
           </g>
         ))}
-        {/* Ideal band per shelf (Austin, 2026-11-11): the shelf's target
+        {/* Ideal band per shelf: the shelf's target
             range for this metric, shaded across the whole window. */}
         {drawn.map((s, k) => s.target ? (
           <g key={'tgt' + k}>
@@ -155,7 +152,7 @@ export function TimeChart({ series = [], runs = [], fromMs, toMs, yMin = 0, yMax
             </g>
           );
         })}
-        {/* Window average per shelf (Austin, 2026-11-11): a straight line
+        {/* Window average per shelf: a straight line
             through the chart, labelled at the right edge. */}
         {averages && drawn.map((s, k) => {
           const m = mean(s.points);
@@ -178,9 +175,9 @@ export function TimeChart({ series = [], runs = [], fromMs, toMs, yMin = 0, yMax
       </svg>
       {rows.length > 0 && (
         <div className="tc-tip" style={{ left: flip ? undefined : hx + 12, right: flip ? (w - hx + 12) : undefined, top: padT }}>
-          <div className="tc-tip-t">{fmtStamp(rows[0].p.t)}</div>
+          <div className="tc-tip-t">{fmtHoverStamp(rows[0].p.t)}</div>
           {hoverRun && (
-            <div className="tc-tip-run">Watered {hoverRun.mins} min · {fmtStamp(hoverRun.t0).split(' · ')[1]}{hoverRun.source ? ` · ${hoverRun.source}` : ''}</div>
+            <div className="tc-tip-run">Watered {hoverRun.mins} min · {fmtClock(hoverRun.t0)}{hoverRun.source ? ` · ${hoverRun.source}` : ''}{hoverRun.by ? ` · by ${hoverRun.by}` : ''}</div>
           )}
           {rows.map((r, k) => (
             <div key={k} className="tc-tip-r">

@@ -222,8 +222,8 @@ func (r *BatchRepo) Conditions(zoneKey string, from, to time.Time) (ShelfConditi
 	}
 	if err := r.db.QueryRow(`SELECT COUNT(*) FROM irrigation_cycles
 		WHERE zone_id = ? AND started_at >= ? AND started_at < ?
-		  AND COALESCE(actual_duration_seconds, 0) > 0
-		  AND COALESCE(trigger_source, '') NOT IN ('drain', 'purge')`, zoneID, from, to).Scan(&c.Waterings); err != nil {
+		  AND `+pumpRan+`
+		  AND `+notDrainOrPurge, zoneID, from, to).Scan(&c.Waterings); err != nil {
 		return c, err
 	}
 	if sensorKey.Valid && sensorKey.String != "" {

@@ -6,12 +6,13 @@ package devices
 import (
 	"context"
 	"fmt"
+	"propagation-controller/internal/devices/health"
 	"sync"
 	"time"
 
 	"propagation-controller/internal/bus"
 	"propagation-controller/internal/devices/relay"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -26,9 +27,9 @@ import (
 //	wire 7    T5 lights (120 VAC)    software 8
 //
 // All circulation fans are ganged on one relay — they're single-speed units
-// and Austin wants a simple on/off toggle. Lights are rack-wide: one relay,
+// and a simple on/off toggle is all they need. Lights are rack-wide: one relay,
 // one schedule, all eight fixtures on or off together.
-var DefaultAssignments = map[int]string{
+var defaultAssignments = map[int]string{
 	1: "Solenoid Valve 1 (Shelf 1)",
 	2: "Solenoid Valve 2 (Shelf 2)",
 	3: "Solenoid Valve 3 (Shelf 3)",
@@ -49,8 +50,23 @@ const (
 // forced safe state (spec §12.2): valves, fans, spares, and the pump — every
 // channel but the lights, which the lighting module owns. The Numato holds
 // its last state on external 12 V, so an open valve or a running fan with
-// nobody driving it is a real hazard (audit 2026-11-10, 2.5).
-var SafeOffChannels = []int{1, 2, 3, FansChannel, 5, 6, PumpChannel}
+// nobody driving it is a real hazard.
+func SafeOffChannels() []int { return []int{1, 2, 3, FansChannel, 5, 6, PumpChannel} }
+
+// ChannelName is a relay channel's job as wired ("" for a channel outside
+// 1..8).
+func ChannelName(ch int) string { return defaultAssignments[ch] }
+
+// IsWateringChannel reports whether the irrigation engine drives a channel:
+// the three shelf valves, the spare reserved for a fourth, and the pump.
+// Raw commands on them are refused while a cycle is running.
+func IsWateringChannel(ch int) bool {
+	switch ch {
+	case 1, 2, 3, 5, PumpChannel:
+		return true
+	}
+	return false
+}
 
 type RelayInfo struct {
 	Channel int         `json:"channel"`
@@ -63,7 +79,7 @@ type Manager struct {
 	driverName string
 	actions    *storage.RelayActionRepo
 	deviceRepo *storage.DeviceRepo
-	events     *logging.EventLogger
+	events     *eventlog.Logger
 	simulation bool
 
 	hub *bus.Hub
@@ -76,18 +92,26 @@ type Manager struct {
 	lastStatus string
 }
 
-// AttachHub enables live relay_action events over SSE.
-func (m *Manager) AttachHub(h *bus.Hub) { m.hub = h }
+// Deps is what a Manager drives and records to.
+type Deps struct {
+	Controller relay.Controller
+	Driver     string // the controller's driver name, for the device registry
+	Actions    *storage.RelayActionRepo
+	Devices    *storage.DeviceRepo
+	Events     *eventlog.Logger
+	Simulation bool
+	Hub        *bus.Hub // may be nil
+}
 
-func NewManager(ctrl relay.Controller, driverName string, actions *storage.RelayActionRepo,
-	deviceRepo *storage.DeviceRepo, events *logging.EventLogger, simulation bool) *Manager {
+func NewManager(d Deps) *Manager {
 	return &Manager{
-		ctrl:       ctrl,
-		driverName: driverName,
-		actions:    actions,
-		deviceRepo: deviceRepo,
-		events:     events,
-		simulation: simulation,
+		ctrl:       d.Controller,
+		driverName: d.Driver,
+		actions:    d.Actions,
+		deviceRepo: d.Devices,
+		events:     d.Events,
+		simulation: d.Simulation,
+		hub:        d.Hub,
 		timers:     map[int]*time.Timer{},
 	}
 }
@@ -110,7 +134,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.registerDevices(status)
 	m.lastStatus = status
 
-	for _, ch := range SafeOffChannels {
+	for _, ch := range SafeOffChannels() {
 		if _, err := m.SetRelay(ctx, ch, relay.Off, "startup", "safe startup state", 0); err != nil {
 			m.events.Error("startup_safe_state_failed",
 				fmt.Sprintf("failed to force relay %d off at startup", ch), "startup",
@@ -131,7 +155,7 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	}
 	m.mu.Unlock()
 
-	for _, ch := range SafeOffChannels {
+	for _, ch := range SafeOffChannels() {
 		if _, err := m.SetRelay(ctx, ch, relay.Off, "system", "controller shutdown", 0); err != nil {
 			m.events.Error("shutdown_safe_state_failed",
 				fmt.Sprintf("failed to force relay %d off at shutdown", ch), "system",
@@ -143,7 +167,9 @@ func (m *Manager) Shutdown(ctx context.Context) {
 
 // SetRelay performs a relay change, durably logs the action, and (for "on"
 // with timeoutSeconds > 0) schedules an automatic off. A new command on the
-// same channel cancels any pending timeout.
+// same channel cancels any pending timeout. actor is the screen or service
+// that sent the command; the person who asked, if any, comes from ctx
+// (WithRequester) and is logged as requested_by.
 func (m *Manager) SetRelay(ctx context.Context, channel int, state relay.State,
 	actor, reason string, timeoutSeconds int) (previous relay.State, err error) {
 
@@ -160,6 +186,10 @@ func (m *Manager) SetRelay(ctx context.Context, channel int, state relay.State,
 		RequestedState: string(state),
 		Actor:          actor,
 		Success:        err == nil,
+	}
+	person := RequesterFrom(ctx)
+	if person != "" {
+		action.RequestedBy = &person
 	}
 	deviceKey := fmt.Sprintf("relay_%d", channel)
 	action.DeviceKey = &deviceKey
@@ -178,14 +208,14 @@ func (m *Manager) SetRelay(ctx context.Context, channel int, state relay.State,
 		action.ErrorMessage = &msg
 		m.events.Error("relay_command_failed",
 			fmt.Sprintf("relay %d -> %s failed", channel, state), actor,
-			map[string]any{"channel": channel, "error": msg})
+			eventlog.WithUser(map[string]any{"channel": channel, "error": msg}, person))
 	}
 	if logErr := m.actions.Insert(action); logErr != nil {
 		m.events.Error("relay_action_log_failed", "failed to persist relay action", "system",
 			map[string]any{"channel": channel, "error": logErr.Error()})
 	}
 	m.hub.Publish("relay_action", map[string]any{
-		"channel": channel, "name": DefaultAssignments[channel],
+		"channel": channel, "name": defaultAssignments[channel],
 		"state": string(state), "actor": actor, "reason": reason, "success": err == nil,
 	})
 	if err != nil {
@@ -222,8 +252,7 @@ func (m *Manager) expireTimeout(channel int, timeoutSeconds int) {
 	}
 }
 
-// AllOff turns every channel off. Used by the all-off endpoint and as the
-// Phase 0 stand-in for emergency stop until the safety supervisor lands.
+// AllOff turns every channel off (the all-off endpoint and screen shutdown).
 func (m *Manager) AllOff(ctx context.Context, actor, reason string) error {
 	var firstErr error
 	for ch := 1; ch <= relay.NumChannels; ch++ {
@@ -247,7 +276,7 @@ func (m *Manager) Snapshot(ctx context.Context) ([]RelayInfo, error) {
 		if !ok {
 			state = relay.Unknown
 		}
-		infos = append(infos, RelayInfo{Channel: ch, Name: DefaultAssignments[ch], State: state})
+		infos = append(infos, RelayInfo{Channel: ch, Name: defaultAssignments[ch], State: state})
 	}
 	return infos, nil
 }
@@ -257,16 +286,16 @@ func (m *Manager) GetRelay(ctx context.Context, channel int) (RelayInfo, error) 
 	if err != nil {
 		return RelayInfo{}, err
 	}
-	return RelayInfo{Channel: channel, Name: DefaultAssignments[channel], State: state}, nil
+	return RelayInfo{Channel: channel, Name: defaultAssignments[channel], State: state}, nil
 }
 
-func (m *Manager) ControllerHealth(ctx context.Context) relay.Health {
+func (m *Manager) ControllerHealth(ctx context.Context) health.Health {
 	return m.ctrl.Health(ctx)
 }
 
 // syncHealth mirrors the driver's status into the device registry when it
 // changes, so a dropped-and-reopened port shows up in /devices and the
-// event log rather than only in the health endpoint (audit 2026-11-10, 2.2b).
+// event log rather than only in the health endpoint.
 func (m *Manager) syncHealth(ctx context.Context) {
 	status := m.ctrl.Health(ctx).Status
 	m.mu.Lock()
@@ -279,20 +308,19 @@ func (m *Manager) syncHealth(ctx context.Context) {
 	m.registerDevices(status)
 	if status == "online" || status == "simulated" {
 		m.events.Info("relay_controller_recovered", "relay controller reachable again", "system",
-			map[string]any{"status": status})
+			map[string]any{eventlog.DetailStatus: status})
 	}
 }
 
 func (m *Manager) registerDevices(status string) {
-	if err := m.deviceRepo.Upsert("relay_controller", "Numato 8-channel USB relay",
-		"relay_controller", m.driverName, "{}", status); err != nil {
+	if err := m.deviceRepo.Upsert(storage.Device{DeviceKey: "relay_controller", Name: "Numato 8-channel USB relay", Type: "relay_controller", Driver: m.driverName, ConfigJSON: "{}", Status: status}); err != nil {
 		m.events.Error("device_registry_failed", "failed to register relay controller", "startup",
 			map[string]any{"error": err.Error()})
 	}
 	for ch := 1; ch <= relay.NumChannels; ch++ {
 		key := fmt.Sprintf("relay_%d", ch)
 		cfg := fmt.Sprintf(`{"channel":%d}`, ch)
-		if err := m.deviceRepo.Upsert(key, DefaultAssignments[ch], "relay_channel", m.driverName, cfg, status); err != nil {
+		if err := m.deviceRepo.Upsert(storage.Device{DeviceKey: key, Name: defaultAssignments[ch], Type: "relay_channel", Driver: m.driverName, ConfigJSON: cfg, Status: status}); err != nil {
 			m.events.Error("device_registry_failed", "failed to register relay channel", "startup",
 				map[string]any{"channel": ch, "error": err.Error()})
 		}

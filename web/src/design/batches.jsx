@@ -1,12 +1,16 @@
-// Batches tab (2026-11-17): what is on the rack and what has happened to it.
-// One row per batch, a dated log under each, and the two CSV sheets of the
-// shared batch format (docs/BATCH-FORMAT.md). Growers keep the records;
-// anyone signed in can export and print.
+// Batches tab: what is on the rack and what has happened to it. One row per
+// batch, a dated log under each, and the two CSV sheets of the shared batch
+// format (docs/BATCH-FORMAT.md). Growers keep the records; anyone signed in
+// can export and print.
 //
-// `store` is the live API: { list, get, create, patch, log, exportUrls,
-// shelves:[{key,name}] }. Without it (design preview) the tab says so.
+// `store` is live/bridges.js makeBatchStore: { list, get, create, update,
+// log, exportUrls, shelves:[{key,name}] }; it passes the API's batch JSON
+// through (docs/BATCH-FORMAT.md). `catalog` is the species register, offered
+// as suggestions for the species field.
 import React from 'react';
-import { PG } from './data.jsx';
+import { Modal, Field } from './modal.jsx';
+import { pad2 } from '../common/time.js';
+import { shelfNamer } from '../common/shelves.js';
 
 const METHODS = [['', '—'], ['direct_sow', 'Direct sow'], ['flood_tray', 'Flood tray'], ['cold_moist_strat', 'Cold moist stratification'],
   ['warm_strat', 'Warm stratification'], ['scarification', 'Scarification'], ['direct_stick', 'Direct stick'],
@@ -16,15 +20,11 @@ const EVENTS = [['counted', 'Counted'], ['sown', 'Sown'], ['germinated', 'Germin
   ['moved', 'Moved'], ['lost', 'Losses'], ['planted_out', 'Planted out'], ['note', 'Note']];
 const EVENT_WORDS = Object.assign({ started: 'Started' }, Object.fromEntries(EVENTS));
 const label = (pairs, v) => (pairs.find((p) => p[0] === v) || [v, v || '—'])[1];
-const today = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const today = () => { const d = new Date(); return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()); };
 const daysSince = (iso) => { const d = new Date(iso + 'T00:00:00'); return isNaN(d) ? null : Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400e3)); };
 const numOrNull = (v) => (v === '' || v == null ? null : Math.max(0, parseInt(v, 10) || 0));
 
-function Field({ k, children, wide }){
-  return <label className={'bt-field' + (wide ? ' wide' : '')}><span className="fx-k">{k}</span>{children}</label>;
-}
-
-function BatchForm({ initial, shelves, onSave, onCancel, busy, error }){
+function BatchForm({ initial, shelves, catalog, onSave, onCancel, busy, error }){
   const [v, setV] = React.useState(() => ({
     batch_code: '', species: '', species_code: '', source: '', started_on: today(), method: '', container: '', medium: '',
     count_started: '', zone_key: '', notes: '', status: 'active', ...(initial || {}),
@@ -34,28 +34,25 @@ function BatchForm({ initial, shelves, onSave, onCancel, busy, error }){
   const ok = v.batch_code.trim() && v.species.trim() && /^\d{4}-\d{2}-\d{2}$/.test(v.started_on);
   const submit = () => onSave({ ...v, count_started: numOrNull(v.count_started) });
   return (
-    <div className="fx-back" onClick={onCancel}><div className="fx-modal" style={{ maxWidth: '640px' }} onClick={(e) => e.stopPropagation()}>
-      <div className="fx-head"><span className="ttl">{initial ? 'Edit batch' : 'New batch'}</span><span className="x" onClick={onCancel}>&times;</span></div>
-      <div className="fx-body bt-form">
-        <Field k="Batch code"><input value={v.batch_code} onChange={set('batch_code')} placeholder="M-07" autoFocus={!initial}/></Field>
-        <Field k="Date started"><input type="date" value={v.started_on} onChange={set('started_on')}/></Field>
-        <Field k="Species" wide>
-          <input value={v.species} onChange={set('species')} list="bt-species" placeholder="Botanical name"/>
-          <datalist id="bt-species">{(PG.SPECIES || []).map((s) => <option key={s.tag} value={s.tag.charAt(0) + s.tag.slice(1).toLowerCase()}>{s.species}</option>)}</datalist>
-        </Field>
-        <Field k="Seed or cutting source" wide><input value={v.source} onChange={set('source')} placeholder="A name or a section, not coordinates"/></Field>
-        <Field k="Method"><select value={v.method} onChange={set('method')}>{METHODS.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select></Field>
-        <Field k="Count started"><input type="number" min="0" inputMode="numeric" value={v.count_started} onChange={set('count_started')}/></Field>
-        <Field k="Container"><input value={v.container} onChange={set('container')} placeholder="2.5 in pot"/></Field>
-        <Field k="Medium"><input value={v.medium} onChange={set('medium')} placeholder="Coir and perlite"/></Field>
-        <Field k="On shelf"><select value={v.zone_key} onChange={set('zone_key')}><option value="">Not on the rack</option>{shelves.map((s) => <option key={s.key} value={s.key}>{s.name}</option>)}</select></Field>
-        {initial && <Field k="Status"><select value={v.status} onChange={set('status')}>{STATUSES.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select></Field>}
-        <Field k="Notes" wide><input value={v.notes} onChange={set('notes')}/></Field>
-      </div>
-      <div className="fx-foot"><span className="note">{error || (initial ? 'Moving it to another shelf is written to the log.' : 'The first log line is written for you.')}</span>
+    <Modal title={initial ? 'Edit batch' : 'New batch'} onClose={onCancel} maxWidth="640px" bodyClassName="bt-form"
+      footer={<React.Fragment><span className="note">{error || (initial ? 'Moving it to another shelf is written to the log.' : 'The first log line is written for you.')}</span>
         <button className="fx-btn" onClick={onCancel}>Cancel</button>
-        <button className="fx-btn primary" disabled={!ok || busy} onClick={submit}>{busy ? 'Saving…' : 'Save'}</button></div>
-    </div></div>
+        <button className="fx-btn primary" disabled={!ok || busy} onClick={submit}>{busy ? 'Saving…' : 'Save'}</button></React.Fragment>}>
+      <Field k="Batch code"><input value={v.batch_code} onChange={set('batch_code')} placeholder="M-07" autoFocus={!initial}/></Field>
+      <Field k="Date started"><input type="date" value={v.started_on} onChange={set('started_on')}/></Field>
+      <Field k="Species" wide>
+        <input value={v.species} onChange={set('species')} list="bt-species" placeholder="Botanical name"/>
+        <datalist id="bt-species">{(catalog || []).map((s) => <option key={s.tag} value={s.tag.charAt(0) + s.tag.slice(1).toLowerCase()}>{s.species}</option>)}</datalist>
+      </Field>
+      <Field k="Seed or cutting source" wide><input value={v.source} onChange={set('source')} placeholder="A name or a section, not coordinates"/></Field>
+      <Field k="Method"><select value={v.method} onChange={set('method')}>{METHODS.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select></Field>
+      <Field k="Count started"><input type="number" min="0" inputMode="numeric" value={v.count_started} onChange={set('count_started')}/></Field>
+      <Field k="Container"><input value={v.container} onChange={set('container')} placeholder="2.5 in pot"/></Field>
+      <Field k="Medium"><input value={v.medium} onChange={set('medium')} placeholder="Coir and perlite"/></Field>
+      <Field k="On shelf"><select value={v.zone_key} onChange={set('zone_key')}><option value="">Not on the rack</option>{shelves.map((s) => <option key={s.key} value={s.key}>{s.name}</option>)}</select></Field>
+      {initial && <Field k="Status"><select value={v.status} onChange={set('status')}>{STATUSES.map(([k, t]) => <option key={k} value={k}>{t}</option>)}</select></Field>}
+      <Field k="Notes" wide><input value={v.notes} onChange={set('notes')}/></Field>
+    </Modal>
   );
 }
 
@@ -106,7 +103,7 @@ function BenchSheet({ batches, shelfName }){
   );
 }
 
-function BatchesTab({ store, role }){
+export function BatchesTab({ store, access, catalog }){
   const [list, setList] = React.useState(null);
   const [err, setErr] = React.useState('');
   const [open, setOpen] = React.useState(null);       // batch with its log
@@ -115,33 +112,30 @@ function BatchesTab({ store, role }){
   const [formErr, setFormErr] = React.useState('');
   const [logErr, setLogErr] = React.useState('');
   const [showDone, setShowDone] = React.useState(false);
-  const canWrite = role === 'Grower' || role === 'Steward';
-  const shelves = (store && store.shelves) || [];
-  const shelfName = (key) => (shelves.find((s) => s.key === key) || {}).name || '';
+  const canWrite = access.canOperate;
+  const shelves = store.shelves;
+  const shelfName = shelfNamer(shelves);
 
   const reload = React.useCallback(() => {
-    if (!store) return Promise.resolve();
-    return store.list().then((r) => { setList(r.batches || []); setErr(''); })
-      .catch((e) => setErr((e && e.message) || 'Could not read the batches.'));
+    return store.list().then((l) => { setList(l); setErr(''); })
+      .catch((e) => setErr(e.message || 'Could not read the batches.'));
   }, [store]);
   React.useEffect(() => { reload(); }, [reload]);
 
-  if (!store) return <div className="db-h"><div className="ttl">Batches</div><div className="sub">Available on a running unit</div></div>;
-
-  const openBatch = (id) => store.get(id).then(setOpen).catch((e) => setErr(e.message));
+  const openBatch = (id) => store.get(id).then(setOpen).catch((e) => setErr(e.message || 'Could not read the batch.'));
   const save = (body) => {
     setBusy(true); setFormErr('');
     const editing = form && form.id;
-    (editing ? store.patch(form.id, body) : store.create(body))
+    (editing ? store.update(form.id, body) : store.create(body))
       .then((b) => { setForm(null); setOpen(b); return reload(); })
-      .catch((e) => setFormErr((e && e.message) || 'Could not save.'))
+      .catch((e) => setFormErr(e.message || 'Could not save.'))
       .finally(() => setBusy(false));
   };
   const addLine = (body) => {
     setBusy(true); setLogErr('');
     return store.log(open.id, body)
       .then((b) => { setOpen(b); reload(); return true; })
-      .catch((e) => { setLogErr((e && e.message) || 'Could not add the line.'); return false; })
+      .catch((e) => { setLogErr(e.message || 'Could not add the line.'); return false; })
       .finally(() => setBusy(false));
   };
 
@@ -155,12 +149,12 @@ function BatchesTab({ store, role }){
         <div className="ttl">Batches</div>
         <div className="sub">What is on the rack · where it came from · what has happened to it</div>
       </div>
-      {!role && <div className="ro-note">Read-only. Sign in to export or print; sign in as a Grower to keep the records.</div>}
+      {!access.signedIn && <div className="ro-note">Read-only. Sign in to export or print; sign in as a Grower to keep the records.</div>}
       <div className="bt-bar">
         {canWrite && <button className="fx-btn primary" onClick={() => { setFormErr(''); setForm({}); }}>New batch</button>}
-        {role && <a className="fx-btn" href={store.exportUrls.batches} download>Batches CSV</a>}
-        {role && <a className="fx-btn" href={store.exportUrls.log} download>Log CSV</a>}
-        {role && <button className="fx-btn" disabled={!rows.length} onClick={() => window.print()}>Print bench sheet</button>}
+        {access.signedIn && <a className="fx-btn" href={store.exportUrls.batches} download>Batches CSV</a>}
+        {access.signedIn && <a className="fx-btn" href={store.exportUrls.log} download>Log CSV</a>}
+        {access.signedIn && <button className="fx-btn" disabled={!rows.length} onClick={() => window.print()}>Print bench sheet</button>}
       </div>
       {err && <div className="ro-note">{err}</div>}
       <div className="panel">
@@ -204,10 +198,8 @@ function BatchesTab({ store, role }){
         </div>
       )}
 
-      {form && <BatchForm initial={form.id ? form : null} shelves={shelves} onSave={save} onCancel={() => setForm(null)} busy={busy} error={formErr}/>}
+      {form && <BatchForm initial={form.id ? form : null} shelves={shelves} catalog={catalog} onSave={save} onCancel={() => setForm(null)} busy={busy} error={formErr}/>}
       <BenchSheet batches={rows} shelfName={shelfName}/>
     </div>
   );
 }
-
-export { BatchesTab };

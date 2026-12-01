@@ -1,12 +1,13 @@
 package auth
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 
 	"github.com/rs/zerolog"
 
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -20,7 +21,7 @@ func newService(t *testing.T) *Service {
 	if err := storage.Migrate(db); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	events := logging.NewEventLogger(zerolog.Nop(), storage.NewEventRepo(db))
+	events := eventlog.New(zerolog.Nop(), storage.NewEventRepo(db), nil)
 	return NewService(storage.NewUserRepo(db), storage.NewSessionRepo(db), events)
 }
 
@@ -132,5 +133,46 @@ func TestUserManagementAndLastAdminGuard(t *testing.T) {
 	}
 	if _, _, err := s.Login("M. Reyes", newPw); err != nil {
 		t.Errorf("new password rejected: %v", err)
+	}
+}
+
+// A refused update changes nothing: the role change in the same request as
+// a too-short password is not applied.
+func TestUpdateUserIsAllOrNothing(t *testing.T) {
+	s := newService(t)
+	if err := s.CreateUser("admin-one", "longenough1", RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CreateUser("grower", "longenough1", RoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	role, short := RoleViewer, "short"
+	err := s.UpdateUser("grower", &role, nil, &short, "admin-one")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("want ErrInvalid, got %v", err)
+	}
+	users, _ := s.ListUsers()
+	for _, u := range users {
+		if u.Username == "grower" && u.Role != RoleOperator {
+			t.Fatalf("role changed by a refused request: %s", u.Role)
+		}
+	}
+	if err := s.UpdateUser("nobody", &role, nil, nil, "admin-one"); !errors.Is(err, ErrUnknownUser) {
+		t.Errorf("unknown user: %v", err)
+	}
+	demote := RoleOperator
+	if err := s.UpdateUser("admin-one", &demote, nil, nil, "admin-one"); !errors.Is(err, ErrConflict) {
+		t.Errorf("demoting the last admin: %v", err)
+	}
+	if err := s.CreateUser("grower", "longenough1", RoleOperator); !errors.Is(err, ErrConflict) {
+		t.Errorf("taken name: %v", err)
+	}
+}
+
+func TestRoleName(t *testing.T) {
+	for code, name := range map[string]string{RoleAdmin: "Steward", RoleOperator: "Grower", RoleViewer: "Viewer", "other": "other"} {
+		if got := RoleName(code); got != name {
+			t.Errorf("RoleName(%q) = %q, want %q", code, got, name)
+		}
 	}
 }

@@ -5,9 +5,7 @@
 package auth
 
 import (
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -15,7 +13,9 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
+	"propagation-controller/internal/fault"
+	"propagation-controller/internal/secret"
 	"propagation-controller/internal/storage"
 )
 
@@ -41,6 +41,20 @@ func RoleLevel(role string) int {
 	}
 }
 
+// RoleName is the name people see for a stored role code: Steward,
+// Grower or Viewer.
+func RoleName(role string) string {
+	switch role {
+	case RoleAdmin:
+		return "Steward"
+	case RoleOperator:
+		return "Grower"
+	case RoleViewer:
+		return "Viewer"
+	}
+	return role
+}
+
 func ValidRole(role string) bool { return RoleLevel(role) > 0 }
 
 var usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._ \-]{2,40}$`)
@@ -48,10 +62,10 @@ var usernameRe = regexp.MustCompile(`^[a-zA-Z0-9._ \-]{2,40}$`)
 type Service struct {
 	users    *storage.UserRepo
 	sessions *storage.SessionRepo
-	events   *logging.EventLogger
+	events   *eventlog.Logger
 }
 
-func NewService(users *storage.UserRepo, sessions *storage.SessionRepo, events *logging.EventLogger) *Service {
+func NewService(users *storage.UserRepo, sessions *storage.SessionRepo, events *eventlog.Logger) *Service {
 	return &Service{users: users, sessions: sessions, events: events}
 }
 
@@ -64,7 +78,7 @@ func (s *Service) SetupRequired() bool {
 // Setup creates the first admin account. It only works while no users exist.
 func (s *Service) Setup(username, password string) error {
 	if !s.SetupRequired() {
-		return fmt.Errorf("setup already completed — sign in as an admin to add operators")
+		return refuse(ErrConflict, "setup already completed — sign in as an admin to add operators")
 	}
 	if err := s.CreateUser(username, password, RoleAdmin); err != nil {
 		return err
@@ -73,12 +87,36 @@ func (s *Service) Setup(username, password string) error {
 	return nil
 }
 
+// Kinds of user-management refusal, for errors.Is. The message of the
+// returned error is the reason, written for the person at the screen.
+var (
+	ErrUnknownUser = fault.NewKind(fault.NotFound, "unknown user")
+	ErrInvalid     = fault.NewKind(fault.Invalid, "invalid account details")
+	ErrConflict    = fault.NewKind(fault.Conflict, "conflicts with existing accounts")
+	ErrBadLogin    = errors.New("invalid username or password")
+)
+
+func refuse(kind *fault.Kind, format string, a ...any) error {
+	return fault.Refuse(kind, format, a...)
+}
+
 func validateCredentials(username, password string) error {
 	if !usernameRe.MatchString(strings.TrimSpace(username)) {
-		return fmt.Errorf("username must be 2–40 characters (letters, numbers, . _ - and spaces)")
+		return refuse(ErrInvalid, "username must be 2–40 characters (letters, numbers, . _ - and spaces)")
 	}
+	return validatePassword(password)
+}
+
+func validatePassword(password string) error {
 	if len(password) < 8 {
-		return fmt.Errorf("password must be at least 8 characters")
+		return refuse(ErrInvalid, "password must be at least 8 characters")
+	}
+	return nil
+}
+
+func validateRole(role string) error {
+	if !ValidRole(role) {
+		return refuse(ErrInvalid, "role must be admin, operator, or viewer")
 	}
 	return nil
 }
@@ -88,13 +126,13 @@ func (s *Service) CreateUser(username, password, role string) error {
 	if err := validateCredentials(username, password); err != nil {
 		return err
 	}
-	if !ValidRole(role) {
-		return fmt.Errorf("role must be admin, operator, or viewer")
+	if err := validateRole(role); err != nil {
+		return err
 	}
 	if existing, err := s.users.GetByUsername(username); err != nil {
 		return err
 	} else if existing != nil {
-		return fmt.Errorf("username %q is taken", username)
+		return refuse(ErrConflict, "username %q is taken", username)
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -120,24 +158,32 @@ func (s *Service) Login(username, password string) (*storage.User, string, error
 		hash = user.PasswordHash
 	}
 	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil || user == nil || !user.Enabled {
-		return nil, "", fmt.Errorf("invalid username or password")
+		return nil, "", ErrBadLogin
 	}
 
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
+	token, err := secret.New("", 32)
+	if err != nil {
 		return nil, "", err
 	}
-	token := hex.EncodeToString(raw)
-	if err := s.sessions.Insert(user.ID, hashToken(token), time.Now().Add(SessionTTL)); err != nil {
+	if err := s.sessions.Insert(user.ID, secret.Hash(token), time.Now().Add(SessionTTL)); err != nil {
 		return nil, "", err
 	}
-	s.sessions.DeleteExpired()
+	if err := s.sessions.DeleteExpired(); err != nil {
+		s.events.Warn("session_cleanup_failed", "expired sessions could not be cleared", "system",
+			map[string]any{"error": err.Error()})
+	}
 	s.events.Info("user_signed_in", username+" signed in", username, nil)
 	return user, token, nil
 }
 
+// Logout ends a session. A session that cannot be deleted is logged: the
+// cookie is cleared either way, but the token would stay valid until it
+// expires.
 func (s *Service) Logout(token string) {
-	s.sessions.Delete(hashToken(token))
+	if err := s.sessions.Delete(secret.Hash(token)); err != nil {
+		s.events.Error("session_delete_failed", "sign-out could not end the session", "system",
+			map[string]any{"error": err.Error()})
+	}
 }
 
 // Resolve returns the user for a session token, or nil.
@@ -145,8 +191,12 @@ func (s *Service) Resolve(token string) *storage.User {
 	if token == "" {
 		return nil
 	}
-	user, err := s.sessions.ResolveUser(hashToken(token))
+	user, err := s.sessions.ResolveUser(secret.Hash(token))
 	if err != nil {
+		// Treated as signed out (fail closed), but a database fault is not
+		// a bad cookie, so it is logged.
+		s.events.Error("session_lookup_failed", "could not read a session; treating the request as signed out", "system",
+			map[string]any{"error": err.Error()})
 		return nil
 	}
 	return user
@@ -160,46 +210,57 @@ func (s *Service) UpdateUser(username string, role *string, enabled *bool, newPa
 		return err
 	}
 	if user == nil {
-		return fmt.Errorf("unknown user %q", username)
+		return refuse(ErrUnknownUser, "unknown user %q", username)
 	}
+	// Check everything before the first write, so a refused request changes
+	// nothing.
 	if role != nil {
-		if !ValidRole(*role) {
-			return fmt.Errorf("role must be admin, operator, or viewer")
+		if err := validateRole(*role); err != nil {
+			return err
 		}
-		if user.Role == RoleAdmin && *role != RoleAdmin {
-			if err := s.guardLastAdmin(username); err != nil {
-				return err
-			}
+	}
+	if newPassword != nil {
+		if err := validatePassword(*newPassword); err != nil {
+			return err
 		}
+	}
+	losingAdmin := user.Role == RoleAdmin &&
+		((role != nil && *role != RoleAdmin) || (enabled != nil && !*enabled))
+	if losingAdmin {
+		if err := s.guardLastAdmin(username); err != nil {
+			return err
+		}
+	}
+	var hash []byte
+	if newPassword != nil {
+		if hash, err = bcrypt.GenerateFromPassword([]byte(*newPassword), bcrypt.DefaultCost); err != nil {
+			return err
+		}
+	}
+
+	if role != nil {
 		if err := s.users.SetRole(username, *role); err != nil {
 			return err
 		}
 	}
 	if enabled != nil {
 		if !*enabled {
-			if user.Role == RoleAdmin {
-				if err := s.guardLastAdmin(username); err != nil {
-					return err
-				}
-			}
-			s.sessions.DeleteForUser(user.ID)
+			// Sessions of a disabled account stop resolving anyway (ResolveUser
+			// requires enabled); deleting them is tidiness, so a failure is
+			// only logged.
+			s.endSessions(user.ID, "")
 		}
 		if err := s.users.SetEnabled(username, *enabled); err != nil {
 			return err
 		}
 	}
-	if newPassword != nil {
-		if len(*newPassword) < 8 {
-			return fmt.Errorf("password must be at least 8 characters")
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(*newPassword), bcrypt.DefaultCost)
-		if err != nil {
-			return err
-		}
+	if hash != nil {
 		if err := s.users.SetPassword(username, string(hash)); err != nil {
 			return err
 		}
-		s.sessions.DeleteForUser(user.ID)
+		if err := s.endSessions(user.ID, username); err != nil {
+			return fmt.Errorf("password changed, but signed-in sessions could not be ended: %w", err)
+		}
 	}
 	s.events.Info("user_updated", "operator account updated: "+username, actor, nil)
 	return nil
@@ -211,14 +272,14 @@ func (s *Service) DeleteUser(username, actor string) error {
 		return err
 	}
 	if user == nil {
-		return fmt.Errorf("unknown user %q", username)
+		return refuse(ErrUnknownUser, "unknown user %q", username)
 	}
 	if user.Role == RoleAdmin {
 		if err := s.guardLastAdmin(username); err != nil {
 			return err
 		}
 	}
-	s.sessions.DeleteForUser(user.ID)
+	s.endSessions(user.ID, "") // orphaned sessions resolve to nobody once the account is gone
 	if err := s.users.Delete(username); err != nil {
 		return err
 	}
@@ -240,12 +301,17 @@ func (s *Service) guardLastAdmin(username string) error {
 		}
 	}
 	if admins == 0 {
-		return fmt.Errorf("cannot remove the last admin account")
+		return refuse(ErrConflict, "cannot remove the last admin account")
 	}
 	return nil
 }
 
-func hashToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
+// endSessions signs a user out everywhere, logging a failure.
+func (s *Service) endSessions(userID int64, username string) error {
+	err := s.sessions.DeleteForUser(userID)
+	if err != nil {
+		s.events.Error("session_delete_failed", "could not end a user's sessions", "system",
+			map[string]any{"user": username, "error": err.Error()})
+	}
+	return err
 }

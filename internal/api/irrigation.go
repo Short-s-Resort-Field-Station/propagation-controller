@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -22,20 +23,22 @@ type zoneView struct {
 	Config       json.RawMessage `json:"config"`
 }
 
-func (s *Server) zoneView(z storage.Zone) zoneView {
+// zoneView is a zone as the screens show it. For a caller not signed in,
+// its cycles drop the person who asked for them.
+func (s *Server) zoneView(r *http.Request, z storage.Zone) zoneView {
 	v := zoneView{Zone: z, State: "disabled", Config: json.RawMessage(z.ConfigJSON)}
 	v.ConfigJSON = "" // avoid duplicating raw JSON as a string field
 	if z.Enabled {
-		v.State = s.irrigation.ZoneState(z.ZoneKey)
+		v.State = s.Irrigation.ZoneState(z.ZoneKey)
 	}
-	if lw, err := s.cycles.LastWateringForZone(z.ID); err == nil && lw != nil {
-		v.LastWatering = lw
+	if lw, err := s.Cycles.LastWateringForZone(z.ID); err == nil && lw != nil {
+		v.LastWatering = redactCycle(r, lw)
 	}
-	if last, err := s.cycles.LastForZone(z.ID); err == nil && last != nil {
-		v.LastCycle = last
+	if last, err := s.Cycles.LastForZone(z.ID); err == nil && last != nil {
+		v.LastCycle = redactCycle(r, last)
 	}
 	if z.SoilSensorKey != nil {
-		if latest, err := s.readings.Latest(*z.SoilSensorKey); err == nil && latest != nil {
+		if latest, err := s.Readings.Latest(*z.SoilSensorKey); err == nil && latest != nil {
 			v.LatestValues = map[string]any{"moisture": latest.Value, "read_at": latest.ReadAt}
 		}
 	}
@@ -43,193 +46,68 @@ func (s *Server) zoneView(z storage.Zone) zoneView {
 }
 
 func (s *Server) handleListZones(w http.ResponseWriter, r *http.Request) {
-	zones, err := s.zones.List()
+	zones, err := s.Zones.List()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	views := make([]zoneView, 0, len(zones))
 	for _, z := range zones {
-		views = append(views, s.zoneView(z))
+		views = append(views, s.zoneView(r, z))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"zones":  views,
-		"engine": s.irrigation.Status(),
+		"engine": s.Irrigation.Status(),
 	})
 }
 
-func (s *Server) handleGetZone(w http.ResponseWriter, r *http.Request) {
-	zone, err := s.zones.GetByKey(chi.URLParam(r, "zone_key"))
+// zoneFromPath is the zone named by {zone_key}, or nil after answering 404
+// (unknown) or 500.
+func (s *Server) zoneFromPath(w http.ResponseWriter, r *http.Request) *storage.Zone {
+	zone, err := s.Zones.GetByKey(chi.URLParam(r, "zone_key"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil
 	}
 	if zone == nil {
 		writeError(w, http.StatusNotFound, "unknown zone")
-		return
+		return nil
 	}
-	writeJSON(w, http.StatusOK, s.zoneView(*zone))
+	return zone
 }
 
-type zonePatch struct {
-	Name              *string  `json:"name"`
-	Enabled           *bool    `json:"enabled"`
-	SoilSensorKey     *string  `json:"soil_sensor_key"`
-	MaxFloodSeconds   *int     `json:"max_flood_seconds"`
-	MaxPumpSeconds    *int     `json:"max_pump_seconds"`
-	MinReservoirLevel *float64 `json:"min_reservoir_level"`
-	DefaultRunSeconds *int     `json:"default_run_seconds"`
-	DrainSeconds      *int     `json:"drain_seconds"`
-	PurgeDelaySeconds *int     `json:"purge_delay_seconds"`
-	PurgeSeconds      *int     `json:"purge_seconds"`
-	TargetMoisture    *float64 `json:"target_moisture"`
-	Species           *string  `json:"species"`
-	SpeciesLatin      *string  `json:"species_latin"`
-	Species2          *string  `json:"species2"`
-	Species2Latin     *string  `json:"species2_latin"`
-	// change 3 (species profiles): monitoring-only EC/temp target ranges +
-	// applied-profile linkage. A range field set to 0 clears that bound.
-	ECMin       *float64 `json:"ec_min"`
-	ECMax       *float64 `json:"ec_max"`
-	TempMinF    *float64 `json:"temp_min_f"`
-	TempMaxF    *float64 `json:"temp_max_f"`
-	SpeciesID   *string  `json:"species_id"`
-	ProfileID   *int64   `json:"profile_id"`
-	ProfileName *string  `json:"profile_name"`
-	Stage       *string  `json:"stage"`
+func (s *Server) handleGetZone(w http.ResponseWriter, r *http.Request) {
+	zone := s.zoneFromPath(w, r)
+	if zone == nil {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.zoneView(r, *zone))
 }
 
 func (s *Server) handlePatchZone(w http.ResponseWriter, r *http.Request) {
-	zone, err := s.zones.GetByKey(chi.URLParam(r, "zone_key"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	zone := s.zoneFromPath(w, r)
 	if zone == nil {
-		writeError(w, http.StatusNotFound, "unknown zone")
 		return
 	}
-	var p zonePatch
-	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+	var p irrigation.ZonePatch
+	if err := readJSON(w, r, &p); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if p.Name != nil {
-		zone.Name = *p.Name
-	}
-	if p.Enabled != nil {
-		zone.Enabled = *p.Enabled
-	}
-	if p.SoilSensorKey != nil {
-		if *p.SoilSensorKey == "" {
-			zone.SoilSensorKey = nil
-		} else {
-			zone.SoilSensorKey = p.SoilSensorKey
+	if err := irrigation.ApplyPatch(zone, p); err != nil {
+		status := http.StatusInternalServerError // an unreadable stored config
+		if errors.Is(err, irrigation.ErrInvalidRequest) {
+			status = http.StatusBadRequest
 		}
+		writeError(w, status, err.Error())
+		return
 	}
-	if p.MaxFloodSeconds != nil {
-		if *p.MaxFloodSeconds < 5 {
-			writeError(w, http.StatusBadRequest, "max_flood_seconds must be >= 5")
-			return
-		}
-		zone.MaxFloodSeconds = *p.MaxFloodSeconds
-	}
-	if p.MaxPumpSeconds != nil {
-		if *p.MaxPumpSeconds < 5 {
-			writeError(w, http.StatusBadRequest, "max_pump_seconds must be >= 5")
-			return
-		}
-		zone.MaxPumpSeconds = *p.MaxPumpSeconds
-	}
-	if p.MinReservoirLevel != nil {
-		zone.MinReservoirLevel = p.MinReservoirLevel
-	}
-
-	var cfg irrigation.ZoneConfig
-	json.Unmarshal([]byte(zone.ConfigJSON), &cfg)
-	if p.DefaultRunSeconds != nil {
-		cfg.DefaultRunSeconds = *p.DefaultRunSeconds
-	}
-	if p.DrainSeconds != nil {
-		// A negative value would leave the valve with no backstop timer.
-		if *p.DrainSeconds < 0 || *p.DrainSeconds > irrigation.MaxDrainSeconds {
-			writeError(w, http.StatusBadRequest, "drain_seconds must be between 0 and 3600")
-			return
-		}
-		cfg.DrainSeconds = *p.DrainSeconds
-	}
-	// Post-drain purge (Austin, 2026-11-11): valve re-open after the drain.
-	if p.PurgeDelaySeconds != nil {
-		if *p.PurgeDelaySeconds < 0 || *p.PurgeDelaySeconds > irrigation.MaxPurgeDelaySeconds {
-			writeError(w, http.StatusBadRequest, "purge_delay_seconds must be between 0 and 86400")
-			return
-		}
-		cfg.PurgeDelaySeconds = *p.PurgeDelaySeconds
-	}
-	if p.PurgeSeconds != nil {
-		if *p.PurgeSeconds < 0 || *p.PurgeSeconds > irrigation.MaxPurgeSeconds {
-			writeError(w, http.StatusBadRequest, "purge_seconds must be between 0 and 600 (0 disables)")
-			return
-		}
-		cfg.PurgeSeconds = *p.PurgeSeconds
-	}
-	if p.TargetMoisture != nil {
-		if *p.TargetMoisture <= 0 {
-			cfg.TargetMoisture = nil // 0 or negative clears the target
-		} else {
-			cfg.TargetMoisture = p.TargetMoisture
-		}
-	}
-	if p.Species != nil {
-		cfg.Species = *p.Species
-	}
-	if p.SpeciesLatin != nil {
-		cfg.SpeciesLatin = *p.SpeciesLatin
-	}
-	if p.Species2 != nil {
-		cfg.Species2 = *p.Species2 // empty string clears the second specimen
-	}
-	if p.Species2Latin != nil {
-		cfg.Species2Latin = *p.Species2Latin
-	}
-	// change 3: EC/temp target ranges (monitoring only). A 0 (or negative)
-	// bound clears it, so a range can be removed as well as set.
-	clearable := func(dst **float64, v *float64) {
-		if v == nil {
-			return
-		}
-		if *v <= 0 {
-			*dst = nil
-		} else {
-			nv := *v
-			*dst = &nv
-		}
-	}
-	clearable(&cfg.ECMin, p.ECMin)
-	clearable(&cfg.ECMax, p.ECMax)
-	clearable(&cfg.TempMinF, p.TempMinF)
-	clearable(&cfg.TempMaxF, p.TempMaxF)
-	if p.SpeciesID != nil {
-		cfg.SpeciesID = *p.SpeciesID
-	}
-	if p.ProfileID != nil {
-		cfg.ProfileID = *p.ProfileID
-	}
-	if p.ProfileName != nil {
-		cfg.ProfileName = *p.ProfileName
-	}
-	if p.Stage != nil {
-		cfg.Stage = *p.Stage
-	}
-	body, _ := json.Marshal(cfg)
-	zone.ConfigJSON = string(body)
-
-	if err := s.zones.Update(*zone); err != nil {
+	if err := s.Zones.Update(*zone); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.eventLog.Info("zone_config_updated", "irrigation zone "+zone.ZoneKey+" updated", "api", nil)
-	writeJSON(w, http.StatusOK, s.zoneView(*zone))
+	s.EventLog.Info("zone_config_updated", "irrigation zone "+zone.ZoneKey+" updated", eventActor(r), nil)
+	writeJSON(w, http.StatusOK, s.zoneView(r, *zone))
 }
 
 func (s *Server) handleRunZone(w http.ResponseWriter, r *http.Request) {
@@ -239,53 +117,33 @@ func (s *Server) handleRunZone(w http.ResponseWriter, r *http.Request) {
 		Reason          string `json:"reason"`
 		Actor           string `json:"actor"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	actor := req.Actor
-	if actor == "" {
-		actor = "api"
-	}
-	if !allowedActors[actor] {
-		writeError(w, http.StatusBadRequest, "actor must be api, manual_web, or manual_touch")
+	actor, ok := startActor(req.Actor)
+	if !ok {
+		writeError(w, http.StatusBadRequest, badActor)
 		return
 	}
-	if req.DurationSeconds <= 0 {
-		// A hand watering runs the shelf's own soak time: the moisture rule's
-		// run_duration_seconds, which is the number Edit Shelf's "Soak" field
-		// writes and the confirm dialog quotes. Until 2026-11-17 this used the
-		// zone's default_run_seconds, which no screen edits, so Water Now ran a
-		// different length from the automatic soak. That default is now only
-		// the fallback for a shelf with no rule.
-		if zone, err := s.zones.GetByKey(zoneKey); err == nil && zone != nil {
-			if s.moisture != nil {
-				if rule, err := s.moisture.GetByZoneID(zone.ID); err == nil && rule != nil && rule.RunDurationSeconds > 0 {
-					req.DurationSeconds = rule.RunDurationSeconds
-				}
-			}
-			if req.DurationSeconds <= 0 {
-				var cfg irrigation.ZoneConfig
-				json.Unmarshal([]byte(zone.ConfigJSON), &cfg)
-				req.DurationSeconds = cfg.DefaultRunSeconds
-			}
-		}
-		if req.DurationSeconds <= 0 {
-			req.DurationSeconds = 60
-		}
-	}
-
-	pos, err := s.irrigation.Enqueue(irrigation.Request{
+	run := irrigation.Request{
 		ZoneKey:         zoneKey,
-		DurationSeconds: req.DurationSeconds,
+		DurationSeconds: max(req.DurationSeconds, 0), // none given: the shelf's soak time
 		TriggerType:     actor,
 		TriggerSource:   actor,
 		Reason:          req.Reason,
-	})
-	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		RequestedBy:     requestedBy(r),
+	}
+	if err := s.Irrigation.ApplyDefaults(&run); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
+	pos, err := s.Irrigation.Enqueue(run)
+	if err != nil {
+		writeError(w, refusalStatus(err), err.Error())
+		return
+	}
+	req.DurationSeconds = run.DurationSeconds
 	status := "started"
 	if pos > 1 {
 		status = "queued"
@@ -301,7 +159,7 @@ func (s *Server) handleRunZone(w http.ResponseWriter, r *http.Request) {
 // handleDrainZone opens a shelf's valve for its drain-back time with the pump
 // locked off (touch-screen "Drain"). Same queue as watering: one shelf at a
 // time. duration_seconds overrides the zone's drain_seconds; 0 = zone default.
-// purge: true (Austin, 2026-11-13) makes it a hand purge — the same valve
+// purge: true makes it a hand purge — the same valve
 // re-open the engine does after a drain, for the zone's purge_seconds, tagged
 // "purge" in the cycle history. Refused when the zone's purge is 0/off.
 func (s *Server) handleDrainZone(w http.ResponseWriter, r *http.Request) {
@@ -312,50 +170,38 @@ func (s *Server) handleDrainZone(w http.ResponseWriter, r *http.Request) {
 		Reason          string `json:"reason"`
 		Actor           string `json:"actor"`
 	}
-	if r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-			return
-		}
-	}
-	actor := req.Actor
-	if actor == "" {
-		actor = "api"
-	}
-	if !allowedActors[actor] {
-		writeError(w, http.StatusBadRequest, "actor must be api, manual_web, or manual_touch")
+	if err := readJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	source := "drain"
-	if req.Purge {
-		source = "purge"
-		if req.DurationSeconds == 0 {
-			zone, err := s.zones.GetByKey(zoneKey)
-			if err != nil || zone == nil {
-				writeError(w, http.StatusNotFound, "zone not found")
-				return
-			}
-			var zcfg irrigation.ZoneConfig
-			json.Unmarshal([]byte(zone.ConfigJSON), &zcfg)
-			if zcfg.PurgeSeconds <= 0 {
-				writeError(w, http.StatusConflict, "purge is off for this zone (purge_seconds is 0)")
-				return
-			}
-			req.DurationSeconds = min(zcfg.PurgeSeconds, irrigation.MaxPurgeSeconds)
-		}
+	actor, ok := startActor(req.Actor)
+	if !ok {
+		writeError(w, http.StatusBadRequest, badActor)
+		return
 	}
-	pos, err := s.irrigation.Enqueue(irrigation.Request{
+	source := storage.SourceDrain
+	if req.Purge {
+		source = storage.SourcePurge
+	}
+	drain := irrigation.Request{
 		ZoneKey:         zoneKey,
-		DurationSeconds: req.DurationSeconds,
+		DurationSeconds: req.DurationSeconds, // 0: the shelf's drain (or purge) time
 		DrainOnly:       true,
 		TriggerType:     actor,
 		TriggerSource:   source,
 		Reason:          req.Reason,
-	})
-	if err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		RequestedBy:     requestedBy(r),
+	}
+	if err := s.Irrigation.ApplyDefaults(&drain); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
+	pos, err := s.Irrigation.Enqueue(drain)
+	if err != nil {
+		writeError(w, refusalStatus(err), err.Error())
+		return
+	}
+	req.DurationSeconds = drain.DurationSeconds
 	status := "started"
 	if pos > 1 {
 		status = "queued"
@@ -371,12 +217,9 @@ func (s *Server) handleStopZone(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Actor string `json:"actor"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	actor := req.Actor
-	if actor == "" || !allowedActors[actor] {
-		actor = "api"
-	}
-	if err := s.irrigation.Stop(zoneKey, actor); err != nil {
+	readOptionalJSON(w, r, &req)
+	actor := stopActor(req.Actor)
+	if err := s.Irrigation.Stop(r.Context(), zoneKey, actor); err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
@@ -385,13 +228,16 @@ func (s *Server) handleStopZone(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListCycles(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	cycles, err := s.cycles.List(q.Get("zone"), parseIntOr(q.Get("limit"), 50))
+	cycles, err := s.Cycles.List(q.Get("zone"), parseIntOr(q.Get("limit"), 50))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if cycles == nil {
 		cycles = []storage.Cycle{}
+	}
+	for i := range cycles {
+		redactCycle(r, &cycles[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"cycles": cycles})
 }
@@ -402,7 +248,7 @@ func (s *Server) handleGetCycle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cycle_id must be an integer")
 		return
 	}
-	cycle, err := s.cycles.Get(id)
+	cycle, err := s.Cycles.Get(id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -411,5 +257,5 @@ func (s *Server) handleGetCycle(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown cycle")
 		return
 	}
-	writeJSON(w, http.StatusOK, cycle)
+	writeJSON(w, http.StatusOK, redactCycle(r, cycle))
 }

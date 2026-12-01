@@ -75,7 +75,7 @@ Holding (fc 0x03) and input (fc 0x04) return the same block; valid 0x0000–0x00
 | 0x0007 | ? | 1 |
 | 0x0020–0x0027 | mirror of 0x0000–0x0007 | |
 
-Scan/dump/monitor/write scripts: `mbscan.py`, `mbdump.py`, `mbmon.py`, `mbwrite.py` (pure pyserial, no modbus lib) — copies kept in `tools/modbus/`.
+Scan/dump/monitor/write scripts: `mbscan.py`, `mbdump.py`, `mbmon.py`, `mbwrite.py` (pure pyserial, no modbus lib). `tools/modbus/` holds the canonical copies, with the shared framing in `rtu.py`; deploy all five together from there. Set `MB_PORT` to use an adapter other than the FTDI one. Tests: `cd tools && python3 -m pytest tests` (also run by the release workflow).
 
 ## Solenoid valves — which lead feeds which shelf
 

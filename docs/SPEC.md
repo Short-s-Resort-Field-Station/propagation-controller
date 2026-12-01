@@ -231,6 +231,9 @@ The system should be installable as:
 
 # 5. Directory Structure
 
+This is the layout planned before the build. The current layout is in
+`docs/HANDOFF.md` §5.
+
 ```text
 propagation-controller/
   README.md

@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"strings"
@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"propagation-controller/internal/auth"
+	"propagation-controller/internal/devices"
 	"propagation-controller/internal/storage"
 )
 
@@ -35,19 +36,30 @@ type requestUser struct {
 // is never mistaken for the rack.
 func (s *Server) resolveUser(r *http.Request) *requestUser {
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
-		if u := s.auth.Resolve(c.Value); u != nil {
+		if u := s.Auth.Resolve(c.Value); u != nil {
 			return &requestUser{Username: u.Username, Role: u.Role}
 		}
 	}
-	if r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("Cf-Connecting-Ip") == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err == nil {
-			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-				return &requestUser{Username: "Rack Console", Role: auth.RoleAdmin, Implicit: true}
-			}
-		}
+	if fromRackConsole(r) {
+		return &requestUser{Username: "Rack Console", Role: auth.RoleAdmin, Implicit: true}
 	}
 	return nil
+}
+
+// fromRackConsole reports whether a request comes from the unit itself: a
+// loopback connection that no proxy forwarded. cloudflared and every other
+// proxy add X-Forwarded-For (and Cloudflare Cf-Connecting-Ip), so internet
+// traffic that reaches the daemon through a local proxy is not the rack.
+func fromRackConsole(r *http.Request) bool {
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Cf-Connecting-Ip") != "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // mutationRole maps non-GET API calls to the minimum role that may perform
@@ -57,8 +69,10 @@ func mutationRole(method, path string) string {
 	switch {
 	case strings.HasPrefix(p, "/auth/"):
 		return "" // login/logout/setup manage themselves
+	case strings.HasPrefix(p, "/addons/") && strings.HasSuffix(p, "/events"):
+		return "" // the unit itself only; the handler checks (docs/ADDONS.md §4)
 	case strings.HasPrefix(p, "/push/"):
-		return "" // any signed-in operator owns their own phone (handlers check)
+		return "" // anyone signed in, any role, owns their own phone (handlers check)
 	case strings.HasPrefix(p, "/batches"):
 		// Growers keep the batch records; removing one for good is a Steward's call.
 		if method == "DELETE" {
@@ -75,25 +89,69 @@ func mutationRole(method, path string) string {
 		strings.HasPrefix(p, "/fans/auto"),
 		strings.HasPrefix(p, "/fans/override"),
 		strings.HasPrefix(p, "/diagnostics/"),
-		strings.HasSuffix(p, "/poll"),
-		strings.HasSuffix(p, "/run"),
-		strings.HasSuffix(p, "/drain"),
-		strings.HasSuffix(p, "/stop"),
+		// Suffix rules are tied to their resource so a new route that
+		// happens to end the same way keeps the Steward default.
+		strings.HasPrefix(p, "/sensors/") && strings.HasSuffix(p, "/poll"),
+		strings.HasPrefix(p, "/irrigation/zones/") &&
+			(strings.HasSuffix(p, "/run") || strings.HasSuffix(p, "/drain") || strings.HasSuffix(p, "/stop")),
 		p == "/safety/emergency-stop",
-		p == "/safety/reset": // whoever can stop the rack can reset it (2026-11-17)
+		p == "/safety/reset": // whoever can stop the rack can reset it
 		return auth.RoleOperator
 	default:
 		return auth.RoleAdmin
 	}
 }
 
+// readGate is a GET that is not public. role "" means any signed-in person;
+// msg is what a signed-out caller is told.
+type readGate struct {
+	role string
+	msg  string
+}
+
+// readGateFor lists every read that needs a session, so the rule is in one
+// place rather than repeated in handlers. Reads that only trim what a
+// visitor sees (events) stay public and redact in their
+// handler.
+func readGateFor(path string) (readGate, bool) {
+	p := strings.TrimPrefix(path, "/api/v1")
+	switch {
+	case p == "/users":
+		return readGate{auth.RoleAdmin, "sign in as a Steward"}, true
+	case p == "/system/box":
+		// The network name and LAN address, served through the tunnel.
+		return readGate{"", "sign in to see the control box"}, true
+	case strings.HasPrefix(p, "/export/"):
+		// Seed sources and counts are the grower's records.
+		return readGate{"", "sign in to export"}, true
+	}
+	return readGate{}, false
+}
+
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := s.resolveUser(r)
-		r = r.WithContext(context.WithValue(r.Context(), userKey, user))
+		ctx := context.WithValue(r.Context(), userKey, user)
+		if user != nil {
+			// Every control command below this point is carried out for
+			// this person: the relay layer records them as requested_by.
+			ctx = devices.WithRequester(ctx, user.Username)
+		}
+		r = r.WithContext(ctx)
 
-		// Reads are public: curious followers see everything, touch nothing.
+		// Reads are public, except the few in readGateFor: curious followers
+		// see everything else and touch nothing.
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			if g, gated := readGateFor(r.URL.Path); gated {
+				if user == nil {
+					writeError(w, http.StatusUnauthorized, g.msg)
+					return
+				}
+				if g.role != "" && auth.RoleLevel(user.Role) < auth.RoleLevel(g.role) {
+					writeError(w, http.StatusForbidden, "a "+auth.RoleName(user.Role)+" cannot see this; it needs a "+auth.RoleName(g.role))
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -107,7 +165,7 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if auth.RoleLevel(user.Role) < auth.RoleLevel(required) {
-			writeError(w, http.StatusForbidden, "your role ("+user.Role+") cannot perform this action — "+required+" required")
+			writeError(w, http.StatusForbidden, "a "+auth.RoleName(user.Role)+" cannot do this; it needs a "+auth.RoleName(required))
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -136,7 +194,7 @@ func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request, token 
 func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":           currentUser(r),
-		"setup_required": s.auth.SetupRequired(),
+		"setup_required": s.Auth.SetupRequired(),
 	})
 }
 
@@ -144,19 +202,9 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 // itself (the kiosk, or SSH + curl) — never through a tunnel/proxy (which
 // always adds forwarding headers) and not from the LAN either: the unit sits
 // on an IoT subnet, and any device there could otherwise claim an unset-up
-// unit as its own (audit 2026-11-10, 1.2). The "no users yet" rule still
+// unit as its own. The "no users yet" rule still
 // applies on top of this, in auth.Setup.
-func setupAllowedFrom(r *http.Request) bool {
-	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Cf-Connecting-Ip") != "" {
-		return false
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
+func setupAllowedFrom(r *http.Request) bool { return fromRackConsole(r) }
 
 func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	if !setupAllowedFrom(r) {
@@ -165,16 +213,16 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct{ Username, Password string }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := s.auth.Setup(req.Username, req.Password); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+	if err := s.Auth.Setup(req.Username, req.Password); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
 	// Sign the new admin straight in.
-	_, token, err := s.auth.Login(req.Username, req.Password)
+	_, token, err := s.Auth.Login(req.Username, req.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -187,13 +235,17 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Username, Password string }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	user, token, err := s.auth.Login(req.Username, req.Password)
+	user, token, err := s.Auth.Login(req.Username, req.Password)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, err.Error())
+		status := http.StatusInternalServerError
+		if errors.Is(err, auth.ErrBadLogin) {
+			status = http.StatusUnauthorized
+		}
+		writeError(w, status, err.Error())
 		return
 	}
 	s.setSessionCookie(w, r, token, int(auth.SessionTTL.Seconds()))
@@ -204,7 +256,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(sessionCookie); err == nil {
-		s.auth.Logout(c.Value)
+		s.Auth.Logout(c.Value)
 	}
 	s.setSessionCookie(w, r, "", -1)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "signed_out"})
@@ -224,20 +276,8 @@ func toUserViews(users []storage.User) []userView {
 	return out
 }
 
-func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) *requestUser {
-	u := currentUser(r)
-	if u == nil || auth.RoleLevel(u.Role) < auth.RoleLevel(auth.RoleAdmin) {
-		writeError(w, http.StatusForbidden, "admin required")
-		return nil
-	}
-	return u
-}
-
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	if s.requireAdmin(w, r) == nil {
-		return
-	}
-	users, err := s.auth.ListUsers()
+	users, err := s.Auth.ListUsers()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -246,52 +286,73 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
-	actor := s.requireAdmin(w, r)
-	if actor == nil {
-		return
-	}
 	var req struct{ Username, Password, Role string }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	if err := s.auth.CreateUser(req.Username, req.Password, req.Role); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := s.Auth.CreateUser(req.Username, req.Password, req.Role); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "created"})
+	writeJSON(w, http.StatusCreated, userView{Username: strings.TrimSpace(req.Username), Role: req.Role, Enabled: true})
 }
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
-	actor := s.requireAdmin(w, r)
-	if actor == nil {
-		return
-	}
+	actor := currentUser(r) // a Steward: the middleware enforces the route's role
 	var req struct {
 		Role     *string `json:"role"`
 		Enabled  *bool   `json:"enabled"`
 		Password *string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
 	username := chi.URLParam(r, "username")
-	if err := s.auth.UpdateUser(username, req.Role, req.Enabled, req.Password, actor.Username); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := s.Auth.UpdateUser(username, req.Role, req.Enabled, req.Password, actor.Username); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+	var saved *userView
+	users, err := s.Auth.ListUsers()
+	for _, u := range toUserViews(users) {
+		if u.Username == username {
+			saved = &u
+		}
+	}
+	if !readBack(w, "user", saved, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
-	actor := s.requireAdmin(w, r)
-	if actor == nil {
+	actor := currentUser(r) // a Steward: the middleware enforces the route's role
+	if err := s.Auth.DeleteUser(chi.URLParam(r, "username"), actor.Username); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
-	if err := s.auth.DeleteUser(chi.URLParam(r, "username"), actor.Username); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// signedIn reports whether the caller has a session (the Rack Console
+// counts as one).
+func signedIn(r *http.Request) bool { return currentUser(r) != nil }
+
+// requestedBy is the person a control request is carried out for (their
+// username, or "Rack Console"), or "" when nobody is signed in. It is the
+// value the auth middleware put on the request context.
+func requestedBy(r *http.Request) string { return devices.RequesterFrom(r.Context()) }
+
+// eventActor is who to record for a change made through the API: the
+// signed-in user's name (the Rack Console counts as one), or "api" for a
+// caller without a session. Routes that change things require sign-in, so
+// event log lines, batch log lines and alert acknowledgements all record
+// the person.
+func eventActor(r *http.Request) string {
+	if u := currentUser(r); u != nil {
+		return u.Username
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	return "api"
 }

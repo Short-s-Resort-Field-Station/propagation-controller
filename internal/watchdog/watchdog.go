@@ -84,8 +84,7 @@ func (d *Decider) Step(healthy bool) Action {
 // healthy/unhealthy verdict. One bad reading is a USB hiccup; Threshold
 // consecutive bad readings mean nobody can switch the pump off (the Numato
 // holds state on external 12 V), so the service must be restarted and, if
-// that fails, the port seized and the safe state forced (audit 2026-11-10,
-// 2.2a).
+// that fails, the port seized and the safe state forced.
 type RelayMonitor struct {
 	Threshold int
 	bad       int

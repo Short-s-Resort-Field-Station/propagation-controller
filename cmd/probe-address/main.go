@@ -13,12 +13,11 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
 	"time"
-
-	gm "github.com/goburrow/modbus"
 
 	"propagation-controller/internal/devices/modbus"
 )
@@ -47,25 +46,22 @@ func main() {
 		*port = p
 	}
 
-	h := gm.NewRTUClientHandler(*port)
-	h.BaudRate = *baud
-	h.DataBits = 8
-	h.Parity = "N"
-	h.StopBits = 1
-	h.Timeout = 500 * time.Millisecond
-	if err := h.Connect(); err != nil {
+	ctx := context.Background()
+	bus := modbus.NewRTUBus(*port, *baud)
+	if err := bus.Open(ctx); err != nil {
 		fatal("open %s: %v", *port, err)
 	}
-	defer h.Close()
-	client := gm.NewClient(h)
+	defer bus.Close()
+	read := func(slave uint, address, quantity uint16) ([]byte, error) {
+		return bus.ReadRegisters(ctx, uint8(slave), 3, address, quantity)
+	}
 
 	// The probe at -from must answer, and its address register must agree.
-	h.SlaveId = uint8(*from)
-	regs, err := client.ReadHoldingRegisters(0, 3)
+	regs, err := read(*from, 0, 3)
 	if err != nil {
 		fatal("no probe answered at address %d on %s @ %d baud: %v", *from, *port, *baud, err)
 	}
-	stored, err := client.ReadHoldingRegisters(addrRegister, 1)
+	stored, err := read(*from, addrRegister, 1)
 	if err != nil {
 		fatal("probe at %d did not expose the address register 0x%04X: %v", *from, addrRegister, err)
 	}
@@ -76,8 +72,7 @@ func main() {
 
 	// The target address must be silent — a second device there would leave
 	// two probes answering the same address, which corrupts every read.
-	h.SlaveId = uint8(*to)
-	if _, err := client.ReadHoldingRegisters(0, 1); err == nil {
+	if _, err := read(*to, 0, 1); err == nil {
 		fatal("another device already answers at address %d — pick a free address", *to)
 	}
 
@@ -87,8 +82,7 @@ func main() {
 		return
 	}
 
-	h.SlaveId = uint8(*from)
-	if _, err := client.WriteSingleRegister(addrRegister, uint16(*to)); err != nil {
+	if err := bus.WriteRegister(ctx, uint8(*from), addrRegister, uint16(*to)); err != nil {
 		// Some firmwares apply the write and then answer from the new
 		// address, so a response error here is not conclusive — the
 		// verification read below decides.
@@ -96,8 +90,7 @@ func main() {
 	}
 	time.Sleep(300 * time.Millisecond)
 
-	h.SlaveId = uint8(*to)
-	if _, err := client.ReadHoldingRegisters(0, 1); err != nil {
+	if _, err := read(*to, 0, 1); err != nil {
 		fatal("probe did not answer at new address %d — it may still be at %d; re-run the tool without -yes to inspect", *to, *from)
 	}
 	fmt.Printf("done: probe now answers at address %d. Label the cable.\n", *to)

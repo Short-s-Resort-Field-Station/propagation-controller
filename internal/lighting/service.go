@@ -1,26 +1,31 @@
 // Package lighting implements rack lighting control (spec §10): one relay
-// for the whole rack (all-or-nothing, confirmed by Austin — per-shelf cuts
+// for the whole rack (all-or-nothing — per-shelf cuts
 // happen at the physical switch), a daily photoperiod schedule, manual
 // overrides with optional expiry, and restore-expected-state after reboot.
 //
 // The control loop is edge-triggered: it applies the scheduled state at
 // startup and at schedule transitions, but otherwise leaves the relay alone,
 // so a raw relay command from diagnostics isn't silently fought.
+//
+// The same scheduler drives the circulation fans (NewFanService, on the fan
+// relay): it is a generic timed-relay photoperiod scheduler, named for its
+// first and main use. What differs between the two is one Instance value.
 package lighting
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"propagation-controller/internal/clock"
 	"propagation-controller/internal/devices"
 	"propagation-controller/internal/devices/relay"
-	"propagation-controller/internal/logging"
+	"propagation-controller/internal/eventlog"
+	"propagation-controller/internal/fault"
 	"propagation-controller/internal/safety"
 	"propagation-controller/internal/storage"
 )
@@ -29,8 +34,7 @@ const scheduleKey = "lighting"
 
 // overrideKey is the settings row that carries a manual override across a
 // restart: with the schedule disabled and the lights on by hand, a power
-// blip must not leave the rack dark until a human notices (audit
-// 2026-11-10, 2.11). Cleared overrides are stored as JSON null.
+// blip must not leave the rack dark until a human notices. Cleared overrides are stored as JSON null.
 const overrideKey = "lighting_override"
 
 // FanScheduleKey / FanOverrideKey are the fan instance's rows (see NewFanService).
@@ -53,50 +57,85 @@ type Schedule struct {
 }
 
 func (s Schedule) Validate() error {
-	if _, err := parseHHMM(s.OnTime); err != nil {
+	if _, err := clock.ParseHHMM(s.OnTime); err != nil {
 		return fmt.Errorf("on_time: %w", err)
 	}
-	if _, err := parseHHMM(s.OffTime); err != nil {
+	if _, err := clock.ParseHHMM(s.OffTime); err != nil {
 		return fmt.Errorf("off_time: %w", err)
 	}
 	if _, err := time.LoadLocation(s.Timezone); err != nil {
 		return fmt.Errorf("unknown timezone %q", s.Timezone)
 	}
-	valid := map[string]bool{"mon": true, "tue": true, "wed": true, "thu": true, "fri": true, "sat": true, "sun": true}
-	for _, d := range s.Days {
-		if !valid[strings.ToLower(d)] {
-			return fmt.Errorf("invalid day %q (use mon..sun)", d)
-		}
-	}
-	return nil
+	return clock.ValidateDays(s.Days)
 }
 
+// Mode is a manual override request: force the relay on or off, or hand it
+// back to the schedule.
+type Mode string
+
+const (
+	ModeOn   Mode = "on"
+	ModeOff  Mode = "off"
+	ModeAuto Mode = "auto" // clears the override; only a request, never stored
+)
+
 type Override struct {
-	Mode  string     `json:"mode"` // on | off
+	Mode  Mode       `json:"mode"` // ModeOn | ModeOff
 	Until *time.Time `json:"until,omitempty"`
 	Actor string     `json:"actor"`
 	Since time.Time  `json:"since"`
 }
 
+// Instance is what one scheduler drives and where it keeps its rows. The
+// lighting and fan services differ only in this; the loop and the override
+// semantics are the same.
+type Instance struct {
+	Channel      int    // relay channel
+	Label        string // event-type prefix, log tag and relay-action text: "lighting" | "fans"
+	ScheduleKey  string // schedules-table key
+	ScheduleName string
+	ScheduleType string
+	OverrideKey  string // settings row that carries a manual override across restarts
+	Default      Rule   // seeded by EnsureDefault when no schedule row exists
+}
+
+// lightsInstance: one relay for the whole rack, 06:00–19:30 daily
+// (design handoff).
+var lightsInstance = Instance{
+	Channel: devices.LightsChannel, Label: "lighting",
+	ScheduleKey: scheduleKey, ScheduleName: "Rack lighting photoperiod", ScheduleType: "lighting",
+	OverrideKey: overrideKey,
+	Default:     Rule{OnTime: "06:00", OffTime: "19:30"},
+}
+
+// fansInstance: the circulation fans, one 90-minute run every afternoon,
+// 13:30–15:00, while the lights are on.
+var fansInstance = Instance{
+	Channel: devices.FansChannel, Label: "fans",
+	ScheduleKey: FanScheduleKey, ScheduleName: "Circulation fan schedule", ScheduleType: "fans",
+	OverrideKey: FanOverrideKey,
+	Default:     Rule{OnTime: "13:30", OffTime: "15:00"},
+}
+
+// Deps are the shared dependencies every scheduler instance needs.
+type Deps struct {
+	Manager   *devices.Manager
+	Safety    *safety.Supervisor
+	Schedules *storage.ScheduleRepo
+	Settings  *storage.SettingsRepo
+	Events    *eventlog.Logger
+	Log       zerolog.Logger
+	Interval  time.Duration // tick period; <= 0 means 15 s
+}
+
 type Service struct {
-	// Which relay this instance drives and where it keeps its rows. The
-	// lighting instance uses LightsChannel / "lighting"; the circulation-fan
-	// instance (NewFanService, Austin 2026-11-10 "schedule them like the
-	// lights") uses FansChannel / "fans". Same loop, same override semantics.
-	channel      int
-	label        string // event-type prefix and log tag: "lighting" | "fans"
-	scheduleKey  string
-	scheduleName string
-	scheduleType string
-	overrideKey  string
-	defaultOn    string
-	defaultOff   string
+	inst Instance
 
 	mgr       *devices.Manager
 	safety    *safety.Supervisor
 	schedules *storage.ScheduleRepo
 	settings  *storage.SettingsRepo
-	events    *logging.EventLogger
+	events    *eventlog.Logger
 	log       zerolog.Logger
 	interval  time.Duration
 
@@ -105,48 +144,36 @@ type Service struct {
 	lastExpected *bool
 }
 
-func NewService(mgr *devices.Manager, sup *safety.Supervisor, schedules *storage.ScheduleRepo,
-	settings *storage.SettingsRepo, events *logging.EventLogger, log zerolog.Logger, interval time.Duration) *Service {
+// NewService returns the rack lighting scheduler (relay LightsChannel).
+func NewService(d Deps) *Service { return newService(lightsInstance, d) }
+
+// NewFanService returns the same scheduler bound to the circulation fans
+// (relay FansChannel).
+func NewFanService(d Deps) *Service { return newService(fansInstance, d) }
+
+func newService(inst Instance, d Deps) *Service {
+	interval := d.Interval
 	if interval <= 0 {
 		interval = 15 * time.Second
 	}
-	return &Service{
-		channel: devices.LightsChannel, label: "lighting", scheduleKey: scheduleKey,
-		scheduleName: "Rack lighting photoperiod", scheduleType: "lighting", overrideKey: overrideKey,
-		defaultOn: "06:00", defaultOff: "19:30",
-		mgr: mgr, safety: sup, schedules: schedules, settings: settings,
-		events: events, log: log, interval: interval}
+	return &Service{inst: inst,
+		mgr: d.Manager, safety: d.Safety, schedules: d.Schedules, settings: d.Settings,
+		events: d.Events, log: d.Log, interval: interval}
 }
 
-// NewFanService returns the same scheduler bound to the circulation fans
-// (relay FansChannel). Default seed is Austin's rule (2026-11-10): one
-// 90-minute run every afternoon, 13:30–15:00, while the lights are on.
-func NewFanService(mgr *devices.Manager, sup *safety.Supervisor, schedules *storage.ScheduleRepo,
-	settings *storage.SettingsRepo, events *logging.EventLogger, log zerolog.Logger, interval time.Duration) *Service {
-	svc := NewService(mgr, sup, schedules, settings, events, log, interval)
-	svc.channel = devices.FansChannel
-	svc.label = "fans"
-	svc.scheduleKey = FanScheduleKey
-	svc.scheduleName = "Circulation fan schedule"
-	svc.scheduleType = "fans"
-	svc.overrideKey = FanOverrideKey
-	svc.defaultOn, svc.defaultOff = "13:30", "15:00"
-	return svc
-}
-
-// EnsureDefault seeds the photoperiod schedule from the design handoff
-// (06:00–19:30 daily).
+// EnsureDefault seeds the instance's default schedule when it has none.
 func (s *Service) EnsureDefault(timezone string) error {
-	existing, err := s.schedules.GetByKey(s.scheduleKey)
+	existing, err := s.schedules.GetByKey(s.inst.ScheduleKey)
 	if err != nil {
 		return err
 	}
 	if existing != nil {
 		return nil
 	}
-	rule, _ := json.Marshal(Rule{OnTime: s.defaultOn, OffTime: s.defaultOff})
-	return s.schedules.Upsert(s.scheduleKey, s.scheduleName, s.scheduleType,
-		true, timezone, string(rule), "restore_current_expected_state")
+	rule, _ := json.Marshal(s.inst.Default)
+	return s.schedules.Upsert(storage.ScheduleRow{ScheduleKey: s.inst.ScheduleKey, Name: s.inst.ScheduleName,
+		Type: s.inst.ScheduleType, Enabled: true, Timezone: timezone, RuleJSON: string(rule),
+		MissedRunPolicy: "restore_current_expected_state"})
 }
 
 func (s *Service) Start(ctx context.Context) {
@@ -170,9 +197,9 @@ func (s *Service) Start(ctx context.Context) {
 // An override whose expiry passed while the daemon was down is dropped and
 // the schedule takes over on the first tick.
 func (s *Service) restoreOverride(ctx context.Context) {
-	raw, ok, err := s.settings.Get(s.overrideKey)
+	raw, ok, err := s.settings.Get(s.inst.OverrideKey)
 	if err != nil {
-		s.log.Error().Err(err).Msg(s.label + ": cannot read persisted override")
+		s.log.Error().Err(err).Msg(s.inst.Label + ": cannot read persisted override")
 		return
 	}
 	if !ok {
@@ -182,19 +209,19 @@ func (s *Service) restoreOverride(ctx context.Context) {
 	if err := json.Unmarshal([]byte(raw), &o); err != nil || o == nil {
 		return
 	}
-	if o.Mode != "on" && o.Mode != "off" {
+	if o.Mode != ModeOn && o.Mode != ModeOff {
 		return
 	}
 	if o.Until != nil && time.Now().After(*o.Until) {
 		s.persistOverride(nil)
-		s.events.Info(s.label+"_override_expired", s.label+" override expired during downtime; returning to schedule", o.Actor, nil)
+		s.events.Info(s.inst.Label+"_override_expired", s.inst.Label+" override expired during downtime; returning to schedule", o.Actor, nil)
 		return
 	}
 	s.mu.Lock()
 	s.override = o
 	s.mu.Unlock()
-	s.apply(ctx, o.Mode == "on", o.Actor, "manual lighting override restored after restart")
-	s.events.Info(s.label+"_override_restored", fmt.Sprintf(s.label+" override (%s) restored after restart", o.Mode),
+	s.apply(ctx, o.Mode == ModeOn, o.Actor, "manual "+s.inst.Label+" override restored after restart")
+	s.events.Info(s.inst.Label+"_override_restored", fmt.Sprintf("%s override (%s) restored after restart", s.inst.Label, o.Mode),
 		o.Actor, map[string]any{"until": o.Until})
 }
 
@@ -202,17 +229,20 @@ func (s *Service) restoreOverride(ctx context.Context) {
 func (s *Service) persistOverride(o *Override) {
 	body, err := json.Marshal(o)
 	if err == nil {
-		err = s.settings.Set(s.overrideKey, string(body))
+		err = s.settings.Set(s.inst.OverrideKey, string(body))
 	}
 	if err != nil {
-		s.log.Error().Err(err).Msg(s.label + ": cannot persist override")
+		s.log.Error().Err(err).Msg(s.inst.Label + ": cannot persist override")
 	}
 }
 
+// tick decides under the lock and acts outside it: an expired override is
+// dropped, and the relay is switched only on a schedule transition (or when
+// an expiry hands the relay back to the schedule) with no override standing.
 func (s *Service) tick(ctx context.Context) {
 	sch, err := s.loadSchedule()
 	if err != nil {
-		s.log.Error().Err(err).Msg(s.label + ": cannot load schedule")
+		s.log.Error().Err(err).Msg(s.inst.Label + ": cannot load schedule")
 		return
 	}
 
@@ -223,33 +253,30 @@ func (s *Service) tick(ctx context.Context) {
 	}
 
 	s.mu.Lock()
-	// Expire overrides.
+	var expired *Override
 	if s.override != nil && s.override.Until != nil && time.Now().After(*s.override.Until) {
-		actor := s.override.Actor
+		expired = s.override
 		s.override = nil
-		s.mu.Unlock()
-		s.persistOverride(nil)
-		s.events.Info(s.label+"_override_expired", s.label+" override expired; returning to schedule", actor, nil)
-		s.mu.Lock()
-		if expected != nil {
-			exp := *expected
-			s.lastExpected = &exp
-			s.mu.Unlock()
-			s.apply(ctx, exp, "schedule", "override expired")
-			return
-		}
 	}
-
-	overrideActive := s.override != nil
-	transition := expected != nil && (s.lastExpected == nil || *s.lastExpected != *expected)
+	changed := expected != nil && (s.lastExpected == nil || *s.lastExpected != *expected)
+	// An expiry returns the relay to the schedule even with no transition.
+	switchRelay := expected != nil && s.override == nil && (changed || expired != nil)
 	if expected != nil {
 		exp := *expected
 		s.lastExpected = &exp
 	}
 	s.mu.Unlock()
 
-	if transition && !overrideActive {
-		s.apply(ctx, *expected, "schedule", "scheduled transition")
+	if expired != nil {
+		s.persistOverride(nil)
+		s.events.Info(s.inst.Label+"_override_expired", s.inst.Label+" override expired; returning to schedule", expired.Actor, nil)
+	}
+	if switchRelay {
+		reason := "scheduled transition"
+		if expired != nil {
+			reason = "override expired"
+		}
+		s.apply(ctx, *expected, "schedule", reason)
 	}
 }
 
@@ -261,23 +288,24 @@ func (s *Service) apply(ctx context.Context, on bool, actor, reason string) erro
 	if on {
 		state = relay.On
 	}
-	if err := s.safety.Authorize(s.channel, state); err != nil {
-		s.log.Warn().Err(err).Msg(s.label + ": command blocked by safety")
+	if err := s.safety.Authorize(s.inst.Channel, state); err != nil {
+		s.log.Warn().Err(err).Msg(s.inst.Label + ": command blocked by safety")
 		return fmt.Errorf("blocked by safety: %w", err)
 	}
-	if _, err := s.mgr.SetRelay(ctx, s.channel, state, actor, reason, 0); err != nil {
-		s.events.Error(s.label+"_command_failed", s.label+" relay command failed", actor,
-			map[string]any{"error": err.Error()})
+	if _, err := s.mgr.SetRelay(ctx, s.inst.Channel, state, actor, reason, 0); err != nil {
+		s.events.Error(s.inst.Label+"_command_failed", s.inst.Label+" relay command failed", actor,
+			eventlog.WithUser(map[string]any{"error": err.Error()}, devices.RequesterFrom(ctx)))
 		return fmt.Errorf("relay did not switch: %w", err)
 	}
 	return nil
 }
 
-// SetOverride handles manual on/off. mode "auto" clears the override and
-// reapplies the scheduled state.
-func (s *Service) SetOverride(ctx context.Context, mode, actor string, expiresMinutes int) error {
+// SetOverride handles manual on/off. ModeAuto clears the override and
+// reapplies the scheduled state. actor is the screen label; the person who
+// asked, if any, comes from ctx and goes on the relay action and the event.
+func (s *Service) SetOverride(ctx context.Context, mode Mode, actor string, expiresMinutes int) error {
 	switch mode {
-	case "on", "off":
+	case ModeOn, ModeOff:
 		var until *time.Time
 		if expiresMinutes > 0 {
 			t := time.Now().Add(time.Duration(expiresMinutes) * time.Minute)
@@ -288,16 +316,16 @@ func (s *Service) SetOverride(ctx context.Context, mode, actor string, expiresMi
 		s.override = o
 		s.mu.Unlock()
 		s.persistOverride(o)
-		applyErr := s.apply(ctx, mode == "on", actor, "manual lighting override")
-		s.events.Info(s.label+"_override", fmt.Sprintf(s.label+" manually forced %s", mode), actor,
-			map[string]any{"expires_minutes": expiresMinutes})
+		applyErr := s.apply(ctx, mode == ModeOn, actor, "manual "+s.inst.Label+" override")
+		s.events.Info(s.inst.Label+"_override", fmt.Sprintf("%s manually forced %s", s.inst.Label, mode), actor,
+			eventlog.WithUser(map[string]any{"expires_minutes": expiresMinutes}, devices.RequesterFrom(ctx)))
 		if applyErr != nil {
 			// The override stands (it is what the operator asked for and the
 			// tick keeps trying), but the press must not look like it worked.
-			return fmt.Errorf("%s set to %s, but %v", s.label, mode, applyErr)
+			return fmt.Errorf("%s set to %s, but %v", s.inst.Label, mode, applyErr)
 		}
 		return nil
-	case "auto":
+	case ModeAuto:
 		s.mu.Lock()
 		had := s.override != nil
 		s.override = nil
@@ -305,11 +333,12 @@ func (s *Service) SetOverride(ctx context.Context, mode, actor string, expiresMi
 		s.mu.Unlock()
 		if had {
 			s.persistOverride(nil)
-			s.events.Info(s.label+"_override_cleared", s.label+" override cleared; returning to schedule", actor, nil)
+			s.events.Info(s.inst.Label+"_override_cleared", s.inst.Label+" override cleared; returning to schedule", actor,
+				eventlog.WithUser(nil, devices.RequesterFrom(ctx)))
 		}
 		if expected != nil {
 			if err := s.apply(ctx, *expected, "schedule", "override cleared"); err != nil {
-				return fmt.Errorf("%s back on its schedule, but %v", s.label, err)
+				return fmt.Errorf("%s back on its schedule, but %v", s.inst.Label, err)
 			}
 		}
 		return nil
@@ -319,18 +348,18 @@ func (s *Service) SetOverride(ctx context.Context, mode, actor string, expiresMi
 }
 
 type StatusView struct {
-	State      string    `json:"state"` // scheduled_on | off | manual_on | manual_off | disabled
-	RelayState string    `json:"relay_state"`
-	Override   *Override `json:"override,omitempty"`
-	Schedule   *Schedule `json:"schedule,omitempty"`
+	State      string      `json:"state"` // scheduled_on | off | manual_on | manual_off | disabled
+	RelayState relay.State `json:"relay_state"`
+	Override   *Override   `json:"override,omitempty"`
+	Schedule   *Schedule   `json:"schedule,omitempty"`
 }
 
 func (s *Service) Status(ctx context.Context) StatusView {
 	view := StatusView{}
-	if info, err := s.mgr.GetRelay(ctx, s.channel); err == nil {
-		view.RelayState = string(info.State)
+	if info, err := s.mgr.GetRelay(ctx, s.inst.Channel); err == nil {
+		view.RelayState = info.State
 	} else {
-		view.RelayState = "unknown"
+		view.RelayState = relay.Unknown
 	}
 	sch, err := s.loadSchedule()
 	if err == nil && sch != nil {
@@ -343,7 +372,7 @@ func (s *Service) Status(ctx context.Context) StatusView {
 
 	switch {
 	case override != nil:
-		view.State = "manual_" + override.Mode
+		view.State = "manual_" + string(override.Mode)
 		o := *override
 		view.Override = &o
 	case sch == nil || !sch.Enabled:
@@ -358,19 +387,24 @@ func (s *Service) Status(ctx context.Context) StatusView {
 
 func (s *Service) GetSchedule() (*Schedule, error) { return s.loadSchedule() }
 
+// ErrInvalidSchedule refuses a schedule that does not validate; other
+// PutSchedule errors are storage failures.
+var ErrInvalidSchedule = fault.NewKind(fault.Invalid, "invalid schedule")
+
 func (s *Service) PutSchedule(sch Schedule, actor string) error {
 	if err := sch.Validate(); err != nil {
-		return err
+		return fault.Refuse(ErrInvalidSchedule, "%v", err)
 	}
 	rule, err := json.Marshal(sch.Rule)
 	if err != nil {
 		return err
 	}
-	if err := s.schedules.Upsert(s.scheduleKey, s.scheduleName, s.scheduleType,
-		sch.Enabled, sch.Timezone, string(rule), "restore_current_expected_state"); err != nil {
+	if err := s.schedules.Upsert(storage.ScheduleRow{ScheduleKey: s.inst.ScheduleKey, Name: s.inst.ScheduleName,
+		Type: s.inst.ScheduleType, Enabled: sch.Enabled, Timezone: sch.Timezone, RuleJSON: string(rule),
+		MissedRunPolicy: "restore_current_expected_state"}); err != nil {
 		return err
 	}
-	s.events.Info(s.label+"_schedule_updated", s.label+" schedule updated", actor,
+	s.events.Info(s.inst.Label+"_schedule_updated", s.inst.Label+" schedule updated", actor,
 		map[string]any{"on": sch.OnTime, "off": sch.OffTime, "enabled": sch.Enabled})
 	// Force re-evaluation on the next tick as a fresh transition.
 	s.mu.Lock()
@@ -380,13 +414,13 @@ func (s *Service) PutSchedule(sch Schedule, actor string) error {
 }
 
 func (s *Service) loadSchedule() (*Schedule, error) {
-	row, err := s.schedules.GetByKey(s.scheduleKey)
+	row, err := s.schedules.GetByKey(s.inst.ScheduleKey)
 	if err != nil || row == nil {
 		return nil, err
 	}
 	var rule Rule
 	if err := json.Unmarshal([]byte(row.RuleJSON), &rule); err != nil {
-		return nil, fmt.Errorf("bad lighting rule: %w", err)
+		return nil, fmt.Errorf("bad %s rule: %w", s.inst.Label, err)
 	}
 	return &Schedule{Enabled: row.Enabled, Timezone: row.Timezone, Rule: rule}, nil
 }
@@ -400,35 +434,13 @@ func evaluate(sch Schedule, t time.Time) bool {
 		loc = time.UTC
 	}
 	n := t.In(loc)
-	if len(sch.Days) > 0 {
-		day := strings.ToLower(n.Weekday().String()[:3])
-		found := false
-		for _, d := range sch.Days {
-			if strings.ToLower(d) == day {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
+	if !clock.OnDay(sch.Days, n) {
+		return false
 	}
-	on, err1 := parseHHMM(sch.OnTime)
-	off, err2 := parseHHMM(sch.OffTime)
+	on, err1 := clock.ParseHHMM(sch.OnTime)
+	off, err2 := clock.ParseHHMM(sch.OffTime)
 	if err1 != nil || err2 != nil || on == off {
 		return false
 	}
-	cur := n.Hour()*60 + n.Minute()
-	if on < off {
-		return cur >= on && cur < off
-	}
-	return cur >= on || cur < off // spans midnight
-}
-
-func parseHHMM(v string) (int, error) {
-	t, err := time.Parse("15:04", v)
-	if err != nil {
-		return 0, fmt.Errorf("time %q must be HH:MM (24h)", v)
-	}
-	return t.Hour()*60 + t.Minute(), nil
+	return clock.InWindow(clock.MinuteOfDay(n), on, off)
 }

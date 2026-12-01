@@ -2,6 +2,7 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -29,6 +30,26 @@ func (r *SettingsRepo) Set(key, valueJSON string) error {
 		key, valueJSON,
 	)
 	return err
+}
+
+// GetString reads a setting stored as a JSON string, or "" if it is unset
+// or not a string.
+func (r *SettingsRepo) GetString(key string) (string, error) {
+	raw, ok, err := r.Get(key)
+	if err != nil || !ok {
+		return "", err
+	}
+	var v string
+	if json.Unmarshal([]byte(raw), &v) != nil {
+		return "", nil
+	}
+	return v, nil
+}
+
+// SetString stores a setting as a JSON string.
+func (r *SettingsRepo) SetString(key, value string) error {
+	body, _ := json.Marshal(value)
+	return r.Set(key, string(body))
 }
 
 func (r *SettingsRepo) All() (map[string]string, error) {

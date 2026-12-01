@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 	"time"
 
@@ -12,7 +11,7 @@ import (
 )
 
 func (s *Server) handleListSensors(w http.ResponseWriter, r *http.Request) {
-	list, err := s.sensors.ListSensors(r.Context())
+	list, err := s.Sensors.ListSensors(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -22,24 +21,33 @@ func (s *Server) handleListSensors(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"sensors": list,
-		"bus":     s.sensors.BusHealth(r.Context()),
+		"bus":     s.Sensors.BusHealth(r.Context()),
 	})
 }
 
 // handleSensorLatest accepts either a sensor device key (returns all of its
 // measurements) or a measurement sensor_key like soil_zone_1_moisture.
-func (s *Server) handleSensorLatest(w http.ResponseWriter, r *http.Request) {
+// handleGetSensor is one sensor device: its config, status and latest
+// measurements.
+func (s *Server) handleGetSensor(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "key")
-	dev, err := s.sensors.GetSensor(r.Context(), key)
+	dev, err := s.Sensors.GetSensor(r.Context(), key)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if dev != nil {
-		writeJSON(w, http.StatusOK, dev)
+	if dev == nil {
+		writeError(w, http.StatusNotFound, "unknown sensor "+key)
 		return
 	}
-	latest, err := s.readings.Latest(key)
+	writeJSON(w, http.StatusOK, dev)
+}
+
+// handleSensorLatest is the newest reading for a measurement key
+// (soil_zone_1_moisture). Device status lives at GET /sensors.
+func (s *Server) handleSensorLatest(w http.ResponseWriter, r *http.Request) {
+	key := chi.URLParam(r, "key")
+	latest, err := s.Readings.Latest(key)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -51,14 +59,15 @@ func (s *Server) handleSensorLatest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, latest)
 }
 
+// handleSensorReadings is a measurement's series. Every reply has the same
+// shape: {sensor_key, interval, points[, bucket_seconds]}. interval "raw"
+// (the default) gives stored readings; "hour" the hourly aggregates; a
+// bucket width such as "5m" raw readings summarised per bucket, in the
+// aggregate shape.
 func (s *Server) handleSensorReadings(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "key")
 	q := r.URL.Query()
-	from, ok := parseTimeParam(w, q.Get("from"), "from")
-	if !ok {
-		return
-	}
-	to, ok := parseTimeParam(w, q.Get("to"), "to")
+	from, to, ok := timeRange(w, q)
 	if !ok {
 		return
 	}
@@ -67,7 +76,7 @@ func (s *Server) handleSensorReadings(w http.ResponseWriter, r *http.Request) {
 	// param) — the long-term series that outlives raw retention.
 	switch q.Get("interval") {
 	case "", "raw":
-		readings, err := s.readings.List(key, from, to, parseIntOr(q.Get("limit"), 1000))
+		readings, err := s.Readings.List(key, from, to, parseIntOr(q.Get("limit"), 1000))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -75,9 +84,9 @@ func (s *Server) handleSensorReadings(w http.ResponseWriter, r *http.Request) {
 		if readings == nil {
 			readings = []storage.StoredReading{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": "raw", "readings": readings})
-	case "hour", "hourly":
-		aggs, err := s.aggregates.List(key, from, to, parseIntOr(q.Get("limit"), 720))
+		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": "raw", "points": readings})
+	case "hour":
+		aggs, err := s.Aggregates.List(key, from, to, parseIntOr(q.Get("limit"), 720))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -85,10 +94,10 @@ func (s *Server) handleSensorReadings(w http.ResponseWriter, r *http.Request) {
 		if aggs == nil {
 			aggs = []storage.HourlyAggregate{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": "hour", "aggregates": aggs})
+		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": "hour", "points": aggs})
 	default:
 		// interval=5m / 15m / 30m…: raw readings summarised into fixed buckets
-		// (min/avg/max) for the dashboard's 24-hour timeline (2026-11-11).
+		// (min/avg/max) for the dashboard's 24-hour timeline.
 		// Sub-hour buckets scan raw rows, so the window is capped at 7 days.
 		bucket, err := time.ParseDuration(q.Get("interval"))
 		if err != nil || bucket < time.Minute || bucket > 6*time.Hour {
@@ -107,18 +116,18 @@ func (s *Server) handleSensorReadings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "bucketed readings cover at most 7 days; use interval=hour for longer ranges")
 			return
 		}
-		aggs, err := s.readings.Bucketed(key, start, end, bucket)
+		aggs, err := s.Readings.Bucketed(key, start, end, bucket)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": q.Get("interval"), "bucket_seconds": int(bucket.Seconds()), "aggregates": aggs})
+		writeJSON(w, http.StatusOK, map[string]any{"sensor_key": key, "interval": q.Get("interval"), "bucket_seconds": int(bucket.Seconds()), "points": aggs})
 	}
 }
 
 func (s *Server) handleSensorPoll(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "key")
-	readings, err := s.sensors.PollNow(r.Context(), key)
+	readings, err := s.Sensors.PollNow(r.Context(), key)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -129,25 +138,25 @@ func (s *Server) handleSensorPoll(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSensorConfig(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "key")
 	var cfg sensors.Config
-	if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+	if err := readJSON(w, r, &cfg); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if err := s.sensors.UpdateConfig(key, cfg); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	if err := s.Sensors.UpdateConfig(key, cfg, eventActor(r)); err != nil {
+		writeError(w, refusalStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	s.handleGetSensor(w, r) // the sensor as saved
 }
 
 func (s *Server) handleModbusDiagnostics(w http.ResponseWriter, r *http.Request) {
-	list, err := s.sensors.ListSensors(r.Context())
+	list, err := s.Sensors.ListSensors(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"bus":     s.sensors.BusHealth(r.Context()),
+		"bus":     s.Sensors.BusHealth(r.Context()),
 		"sensors": list,
 	})
 }
@@ -161,13 +170,13 @@ func (s *Server) handleModbusScan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A scan holds the bus for up to ~50 s; the reservoir reading goes stale
-	// and the supervisor aborts a running flood (audit 2026-11-10, 2.8).
-	if active := s.irrigation.Status().Active; active != nil {
+	// and the supervisor aborts a running flood.
+	if active := s.Irrigation.Status().Active; active != nil {
 		writeError(w, http.StatusConflict,
 			"irrigation cycle active on "+active.ZoneKey+" — wait for it to finish before scanning the bus")
 		return
 	}
-	found, err := s.sensors.ScanBus(r.Context(), uint8(start), uint8(end))
+	found, err := s.Sensors.ScanBus(r.Context(), uint8(start), uint8(end))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -178,4 +187,13 @@ func (s *Server) handleModbusScan(w http.ResponseWriter, r *http.Request) {
 		addresses = append(addresses, int(a))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"responding_addresses": addresses, "start": start, "end": end})
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	list, err := s.Devices.List()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": list})
 }

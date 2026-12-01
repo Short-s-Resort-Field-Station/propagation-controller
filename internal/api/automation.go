@@ -1,12 +1,12 @@
 package api
 
 import (
-	"encoding/json"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
 	"propagation-controller/internal/automation"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/storage"
 )
 
@@ -24,16 +24,11 @@ type moistureControlBody struct {
 }
 
 func (s *Server) handleGetMoistureControl(w http.ResponseWriter, r *http.Request) {
-	zone, err := s.zones.GetByKey(chi.URLParam(r, "zone_key"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	zone := s.zoneFromPath(w, r)
 	if zone == nil {
-		writeError(w, http.StatusNotFound, "unknown zone")
 		return
 	}
-	rule, err := s.moisture.GetByZoneID(zone.ID)
+	rule, err := s.Moisture.GetByZoneID(zone.ID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -46,53 +41,15 @@ func (s *Server) handleGetMoistureControl(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handlePutMoistureControl(w http.ResponseWriter, r *http.Request) {
-	zone, err := s.zones.GetByKey(chi.URLParam(r, "zone_key"))
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
+	zone := s.zoneFromPath(w, r)
 	if zone == nil {
-		writeError(w, http.StatusNotFound, "unknown zone")
 		return
 	}
 	var body moistureControlBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := readJSON(w, r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if body.SensorKey == "" {
-		writeError(w, http.StatusBadRequest, "sensor_key is required")
-		return
-	}
-	if body.TriggerBelow <= 0 || body.TriggerBelow >= 100 {
-		writeError(w, http.StatusBadRequest, "trigger_below must be between 0 and 100")
-		return
-	}
-	if body.RecoveredAbove != nil && *body.RecoveredAbove <= body.TriggerBelow {
-		writeError(w, http.StatusBadRequest, "recovered_above must be greater than trigger_below")
-		return
-	}
-	if body.RunDurationSeconds <= 0 || body.RunDurationSeconds > zone.MaxFloodSeconds {
-		writeError(w, http.StatusBadRequest, "run_duration_seconds must be > 0 and within the zone's max flood duration")
-		return
-	}
-	if body.MinimumIntervalMinutes < 0 {
-		writeError(w, http.StatusBadRequest, "minimum_interval_minutes must be >= 0")
-		return
-	}
-	if body.MaxCyclesPerDay != nil && *body.MaxCyclesPerDay < 1 {
-		writeError(w, http.StatusBadRequest, "max_cycles_per_day must be >= 1")
-		return
-	}
-	switch body.SensorOfflineBehavior {
-	case "":
-		body.SensorOfflineBehavior = "lockout"
-	case "lockout", "ignore":
-	default:
-		writeError(w, http.StatusBadRequest, `sensor_offline_behavior must be "lockout" or "ignore"`)
-		return
-	}
-
 	rule := storage.MoistureRule{
 		ZoneID:                 zone.ID,
 		Enabled:                body.Enabled,
@@ -104,14 +61,21 @@ func (s *Server) handlePutMoistureControl(w http.ResponseWriter, r *http.Request
 		MaxCyclesPerDay:        body.MaxCyclesPerDay,
 		SensorOfflineBehavior:  body.SensorOfflineBehavior,
 	}
-	if err := s.moisture.Upsert(rule); err != nil {
+	if err := automation.ValidateRule(&rule, zone.MaxFloodSeconds); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Moisture.Upsert(rule); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.eventLog.Info("moisture_control_updated",
-		"moisture control rule updated for zone "+zone.ZoneKey, "api",
-		map[string]any{"zone": zone.ZoneKey, "enabled": body.Enabled, "trigger_below": body.TriggerBelow})
-	saved, _ := s.moisture.GetByZoneID(zone.ID)
+	s.EventLog.Info("moisture_control_updated",
+		"moisture control rule updated for zone "+zone.ZoneKey, eventActor(r),
+		map[string]any{eventlog.DetailZone: zone.ZoneKey, "enabled": body.Enabled, "trigger_below": body.TriggerBelow})
+	saved, err := s.Moisture.GetByZoneID(zone.ID)
+	if !readBack(w, "rule", saved, err) {
+		return
+	}
 	writeJSON(w, http.StatusOK, saved)
 }
 
@@ -126,47 +90,60 @@ type scheduleBody struct {
 	Rule        automation.ScheduleRule `json:"rule"`
 }
 
-func (s *Server) validateScheduleBody(b *scheduleBody) string {
+// prepareSchedule fills a schedule body's defaults (timezone, name) and
+// checks it. A bad body answers 400 with the reason; a zone that cannot be
+// read answers 500. ok is false when it has written the error.
+func (s *Server) prepareSchedule(w http.ResponseWriter, b *scheduleBody) (ok bool) {
+	bad := func(msg string) bool {
+		writeError(w, http.StatusBadRequest, msg)
+		return false
+	}
 	if b.ScheduleKey == "" {
-		return "schedule_key is required"
+		return bad("schedule_key is required")
 	}
 	if b.Type != "irrigation" {
-		return `type must be "irrigation" (lighting uses /api/v1/lighting/schedule)`
+		return bad(`type must be "irrigation" (lighting uses /api/v1/lighting/schedule)`)
 	}
 	if b.Timezone == "" {
 		b.Timezone = "America/Chicago"
 	}
 	if err := b.Rule.Validate(); err != nil {
-		return err.Error()
+		return bad(err.Error())
 	}
-	zone, err := s.zones.GetByKey(b.Rule.ZoneKey)
-	if err != nil || zone == nil {
-		return "rule.zone_key: unknown zone " + b.Rule.ZoneKey
+	zone, err := s.Zones.GetByKey(b.Rule.ZoneKey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	if zone == nil {
+		return bad("rule.zone_key: unknown zone " + b.Rule.ZoneKey)
 	}
 	if b.Rule.DurationSeconds > zone.MaxFloodSeconds {
-		return "rule.duration_seconds exceeds the zone's max flood duration"
+		return bad("rule.duration_seconds exceeds the zone's max flood duration")
 	}
 	if b.Name == "" {
 		b.Name = b.ScheduleKey
 	}
-	return ""
+	return true
 }
 
-func (s *Server) upsertSchedule(w http.ResponseWriter, b scheduleBody) {
-	rule, _ := json.Marshal(b.Rule)
-	if err := s.schedules.Upsert(b.ScheduleKey, b.Name, b.Type, b.Enabled,
-		b.Timezone, string(rule), "skip"); err != nil {
+func (s *Server) upsertSchedule(w http.ResponseWriter, r *http.Request, b scheduleBody, status int) {
+	if err := s.Schedules.Upsert(storage.ScheduleRow{ScheduleKey: b.ScheduleKey, Name: b.Name, Type: b.Type,
+		Enabled: b.Enabled, Timezone: b.Timezone, RuleJSON: b.Rule.Text(), MissedRunPolicy: "skip"}); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.eventLog.Info("schedule_updated", "schedule "+b.ScheduleKey+" saved", "api",
-		map[string]any{"schedule": b.ScheduleKey, "zone": b.Rule.ZoneKey, "enabled": b.Enabled})
-	saved, _ := s.schedules.GetByKey(b.ScheduleKey)
-	writeJSON(w, http.StatusOK, saved)
+	s.EventLog.Info("schedule_updated", "schedule "+b.ScheduleKey+" saved", eventActor(r),
+		map[string]any{"schedule": b.ScheduleKey, eventlog.DetailZone: b.Rule.ZoneKey, "enabled": b.Enabled})
+	saved, err := s.Schedules.GetByKey(b.ScheduleKey)
+	if !readBack(w, "schedule", saved, err) {
+		return
+	}
+	writeJSON(w, status, saved)
 }
 
 func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.schedules.ListByType("irrigation")
+	rows, err := s.Schedules.ListByType("irrigation")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -178,7 +155,7 @@ func (s *Server) handleListSchedules(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
-	row, err := s.schedules.GetByKey(chi.URLParam(r, "schedule_key"))
+	row, err := s.Schedules.GetByKey(chi.URLParam(r, "schedule_key"))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -192,15 +169,14 @@ func (s *Server) handleGetSchedule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 	var b scheduleBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := readJSON(w, r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if msg := s.validateScheduleBody(&b); msg != "" {
-		writeError(w, http.StatusBadRequest, msg)
+	if !s.prepareSchedule(w, &b) {
 		return
 	}
-	existing, err := s.schedules.GetByKey(b.ScheduleKey)
+	existing, err := s.Schedules.GetByKey(b.ScheduleKey)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -209,33 +185,61 @@ func (s *Server) handleCreateSchedule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "schedule "+b.ScheduleKey+" already exists (use PUT to update)")
 		return
 	}
-	s.upsertSchedule(w, b)
+	s.upsertSchedule(w, r, b, http.StatusCreated)
 }
 
 func (s *Server) handlePutSchedule(w http.ResponseWriter, r *http.Request) {
 	var b scheduleBody
-	if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+	if err := readJSON(w, r, &b); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
 	b.ScheduleKey = chi.URLParam(r, "schedule_key")
-	if msg := s.validateScheduleBody(&b); msg != "" {
-		writeError(w, http.StatusBadRequest, msg)
+	if !s.prepareSchedule(w, &b) {
 		return
 	}
-	s.upsertSchedule(w, b)
+	if !s.requireIrrigationSchedule(w, b.ScheduleKey) {
+		return
+	}
+	s.upsertSchedule(w, r, b, http.StatusOK)
+}
+
+// requireIrrigationSchedule allows the /schedules routes to touch only
+// irrigation schedules: the lights' and fans' rows belong to their own
+// /lighting/schedule and /fans/schedule routes, which keep their shape.
+// It answers 400 and returns false for any other type.
+func (s *Server) requireIrrigationSchedule(w http.ResponseWriter, key string) bool {
+	existing, err := s.Schedules.GetByKey(key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return false
+	}
+	if existing != nil && existing.Type != "irrigation" {
+		writeError(w, http.StatusBadRequest, "the "+key+" schedule is a "+existing.Type+
+			" schedule; change it through its own page")
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleDeleteSchedule(w http.ResponseWriter, r *http.Request) {
 	key := chi.URLParam(r, "schedule_key")
-	if key == "lighting" {
-		writeError(w, http.StatusBadRequest, "the lighting schedule cannot be deleted")
-		return
-	}
-	if err := s.schedules.Delete(key); err != nil {
+	existing, err := s.Schedules.GetByKey(key)
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.eventLog.Info("schedule_deleted", "schedule "+key+" deleted", "api", nil)
-	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	if existing == nil {
+		writeError(w, http.StatusNotFound, "unknown schedule")
+		return
+	}
+	if !s.requireIrrigationSchedule(w, key) {
+		return
+	}
+	if err := s.Schedules.Delete(key); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.EventLog.Info("schedule_deleted", "schedule "+key+" deleted", eventActor(r), nil)
+	w.WriteHeader(http.StatusNoContent)
 }

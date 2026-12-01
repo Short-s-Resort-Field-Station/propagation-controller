@@ -24,7 +24,7 @@ func TestBucketedSummarisesRawReadings(t *testing.T) {
 	db := openTestDB(t)
 	repo := NewReadingRepo(db)
 	devices := NewDeviceRepo(db)
-	if err := devices.Upsert("probe", "Probe", "soil_sensor", "generic_modbus", "{}", "simulated"); err != nil {
+	if err := devices.Upsert(Device{DeviceKey: "probe", Name: "Probe", Type: "soil_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"}); err != nil {
 		t.Fatalf("device: %v", err)
 	}
 	dev, _ := devices.GetByKey("probe")
@@ -56,32 +56,27 @@ func TestOutOfMediaReadingsExcluded(t *testing.T) {
 	repo := NewReadingRepo(db)
 	aggs := NewAggregateRepo(db)
 	devices := NewDeviceRepo(db)
-	devices.Upsert("soil_zone_1", "Probe", "soil_sensor", "generic_modbus", "{}", "simulated")
+	devices.Upsert(Device{DeviceKey: "soil_zone_1", Name: "Probe", Type: "soil_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"})
 	dev, _ := devices.GetByKey("soil_zone_1")
 	base := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
 	var ins []ReadingInsert
-	for i := 0; i < 30; i++ { // minutes 10–14 in air, the rest at 20 %
-		m, ec := 20.0, 400.0
+	// Minutes 10–16 are flagged out of media (5 in air, 2 settling), as the
+	// sensor service stores them; the rest read 20 %.
+	for i := 0; i < 30; i++ {
+		m, ec, q := 20.0, 400.0, "good"
 		if i >= 10 && i < 15 {
 			m, ec = 0, 0
 		}
+		if i >= 10 && i < 17 {
+			q = QualityOutOfMedia
+		}
 		at := base.Add(time.Duration(i) * time.Minute)
 		ins = append(ins,
-			ReadingInsert{SensorKey: "soil_zone_1_moisture", Value: m, Unit: "%", Quality: "good", ReadAt: at},
-			ReadingInsert{SensorKey: "soil_zone_1_ec", Value: ec, Unit: "uS/cm", Quality: "good", ReadAt: at.Add(100 * time.Millisecond)})
+			ReadingInsert{SensorKey: "soil_zone_1_moisture", Value: m, Unit: "%", Quality: q, ReadAt: at},
+			ReadingInsert{SensorKey: "soil_zone_1_ec", Value: ec, Unit: "uS/cm", Quality: q, ReadAt: at.Add(100 * time.Millisecond)})
 	}
 	if err := repo.InsertBatch(dev.ID, ins); err != nil {
 		t.Fatalf("insert: %v", err)
-	}
-	n, err := repo.FlagOutOfMediaHistory(2 * time.Minute)
-	if err != nil {
-		t.Fatalf("flag: %v", err)
-	}
-	if n != 14 { // 5 air + 2 settle minutes, both channels
-		t.Errorf("flagged %d rows, want 14", n)
-	}
-	if n2, _ := repo.FlagOutOfMediaHistory(2 * time.Minute); n2 != 0 {
-		t.Errorf("second pass flagged %d rows, want 0", n2)
 	}
 	if _, err := aggs.AggregateRange(base, base.Add(time.Hour)); err != nil {
 		t.Fatalf("aggregate: %v", err)
@@ -111,7 +106,7 @@ func TestAggregateRangeStaysFast(t *testing.T) {
 	repo := NewReadingRepo(db)
 	aggs := NewAggregateRepo(db)
 	devices := NewDeviceRepo(db)
-	devices.Upsert("soil_zone_1", "Probe", "soil_sensor", "generic_modbus", "{}", "simulated")
+	devices.Upsert(Device{DeviceKey: "soil_zone_1", Name: "Probe", Type: "soil_sensor", Driver: "generic_modbus", ConfigJSON: "{}", Status: "simulated"})
 	dev, _ := devices.GetByKey("soil_zone_1")
 	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Hour)
 	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"}

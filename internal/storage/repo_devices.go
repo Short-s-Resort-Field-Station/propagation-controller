@@ -23,7 +23,12 @@ type DeviceRepo struct{ db *sql.DB }
 
 func NewDeviceRepo(db *sql.DB) *DeviceRepo { return &DeviceRepo{db: db} }
 
-func (r *DeviceRepo) Upsert(deviceKey, name, deviceType, driver, configJSON, status string) error {
+// Upsert registers a device, or refreshes its name, type, driver and status
+// if it is already known. ConfigJSON is written only when the device is
+// first inserted: an operator's later edits (calibration, scale, offset) are
+// kept across restarts, so the seed config a caller passes for an existing
+// device is ignored.
+func (r *DeviceRepo) Upsert(d Device) error {
 	_, err := r.db.Exec(
 		`INSERT INTO devices (device_key, name, type, driver, config_json, status)
 		 VALUES (?, ?, ?, ?, ?, ?)
@@ -33,7 +38,7 @@ func (r *DeviceRepo) Upsert(deviceKey, name, deviceType, driver, configJSON, sta
 		   driver = excluded.driver,
 		   status = excluded.status,
 		   updated_at = CURRENT_TIMESTAMP`,
-		deviceKey, name, deviceType, driver, configJSON, status,
+		d.DeviceKey, d.Name, d.Type, d.Driver, d.ConfigJSON, d.Status,
 	)
 	return err
 }

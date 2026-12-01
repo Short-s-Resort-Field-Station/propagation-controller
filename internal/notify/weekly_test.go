@@ -3,6 +3,10 @@ package notify
 import (
 	"testing"
 	"time"
+
+	"github.com/rs/zerolog"
+
+	"propagation-controller/internal/storage"
 )
 
 func TestWeekDue(t *testing.T) {
@@ -45,5 +49,37 @@ func TestWeeklyText(t *testing.T) {
 	}
 	if _, ok := WeeklyText([]WeeklyShelf{{Name: "Shelf 1"}}); ok {
 		t.Error("a week with nothing measured sends nothing")
+	}
+}
+
+type fakeZones []storage.Zone
+
+func (f fakeZones) List() ([]storage.Zone, error) { return f, nil }
+
+type fakeWeek struct {
+	batches []storage.Batch
+	conds   map[string]storage.ShelfConditions
+}
+
+func (f fakeWeek) List() ([]storage.Batch, error) { return f.batches, nil }
+func (f fakeWeek) Conditions(zoneKey string, _, _ time.Time) (storage.ShelfConditions, error) {
+	return f.conds[zoneKey], nil
+}
+
+// weeklyShelves names each shelf's newest batch (the list is newest first)
+// and carries the measured conditions through.
+func TestWeeklyShelves(t *testing.T) {
+	s := New(Deps{Keys: Keys{}, Subs: nil, Hub: nil, Zones: fakeZones{{ZoneKey: "zone_1", Name: "Shelf 1"}, {ZoneKey: "zone_2", Name: "Shelf 2"}}, Rules: nil, Readings: nil, Maintenance: nil, Log: zerolog.Nop()})
+	lo, hi := 28.5, 47.5
+	src := fakeWeek{
+		batches: []storage.Batch{{BatchCode: "B-NEW", ZoneKey: "zone_1"}, {BatchCode: "B-OLD", ZoneKey: "zone_1"}, {BatchCode: "B-OFF"}},
+		conds:   map[string]storage.ShelfConditions{"zone_1": {Waterings: 3, MoistureLow: &lo, MoistureHigh: &hi}},
+	}
+	got, err := s.weeklyShelves(src, time.Now().Add(-7*24*time.Hour), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Batch != "B-NEW" || got[0].Waterings != 3 || *got[0].Low != 28.5 || got[1].Batch != "" || got[1].Waterings != 0 {
+		t.Fatalf("weekly shelves = %+v", got)
 	}
 }

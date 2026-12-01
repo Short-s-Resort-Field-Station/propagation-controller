@@ -13,45 +13,17 @@ package automation
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
 
+	"propagation-controller/internal/clock"
+	"propagation-controller/internal/eventlog"
 	"propagation-controller/internal/irrigation"
-	"propagation-controller/internal/logging"
 	"propagation-controller/internal/storage"
 )
-
-// ScheduleRule is the rule_json payload for type=irrigation schedules.
-type ScheduleRule struct {
-	ZoneKey         string   `json:"zone_key"`
-	StartTime       string   `json:"start_time"` // "HH:MM"
-	DurationSeconds int      `json:"duration_seconds"`
-	Days            []string `json:"days,omitempty"` // lowercase mon..sun; empty = daily
-}
-
-func (r ScheduleRule) Validate() error {
-	if r.ZoneKey == "" {
-		return fmt.Errorf("zone_key is required")
-	}
-	if _, err := parseHHMM(r.StartTime); err != nil {
-		return err
-	}
-	if r.DurationSeconds <= 0 {
-		return fmt.Errorf("duration_seconds must be > 0")
-	}
-	valid := map[string]bool{"mon": true, "tue": true, "wed": true, "thu": true, "fri": true, "sat": true, "sun": true}
-	for _, d := range r.Days {
-		if !valid[strings.ToLower(d)] {
-			return fmt.Errorf("invalid day %q (use mon..sun)", d)
-		}
-	}
-	return nil
-}
 
 type Service struct {
 	engine    *irrigation.Engine
@@ -61,7 +33,7 @@ type Service struct {
 	readings  *storage.ReadingRepo
 	schedules *storage.ScheduleRepo
 	settings  *storage.SettingsRepo
-	events    *logging.EventLogger
+	events    *eventlog.Logger
 	log       zerolog.Logger
 
 	interval time.Duration
@@ -78,16 +50,28 @@ type Service struct {
 	lastBlock map[string]string
 }
 
-func NewService(engine *irrigation.Engine, zones *storage.ZoneRepo, cycles *storage.CycleRepo,
-	rules *storage.MoistureRuleRepo, readings *storage.ReadingRepo, schedules *storage.ScheduleRepo,
-	settings *storage.SettingsRepo, events *logging.EventLogger, log zerolog.Logger,
-	interval time.Duration) *Service {
+// Deps is what the automation service is built from. Interval 0 means 10 s.
+type Deps struct {
+	Engine    *irrigation.Engine
+	Zones     *storage.ZoneRepo
+	Cycles    *storage.CycleRepo
+	Rules     *storage.MoistureRuleRepo
+	Readings  *storage.ReadingRepo
+	Schedules *storage.ScheduleRepo
+	Settings  *storage.SettingsRepo
+	Events    *eventlog.Logger
+	Log       zerolog.Logger
+	Interval  time.Duration
+}
+
+func NewService(d Deps) *Service {
+	interval := d.Interval
 	if interval <= 0 {
 		interval = 10 * time.Second
 	}
 	return &Service{
-		engine: engine, zones: zones, cycles: cycles, rules: rules, readings: readings,
-		schedules: schedules, settings: settings, events: events, log: log,
+		engine: d.Engine, zones: d.Zones, cycles: d.Cycles, rules: d.Rules, readings: d.Readings,
+		schedules: d.Schedules, settings: d.Settings, events: d.Events, log: d.Log,
 		interval: interval, nowFn: time.Now,
 		awaitingRecovery: map[string]bool{}, lastBlock: map[string]string{},
 	}
@@ -116,20 +100,15 @@ func (s *Service) Start(ctx context.Context) {
 
 // Enabled reports the global automation switch (settings key "automation").
 // Fail safe: a missing, unreadable, or malformed value means OFF — nothing
-// waters because a PUT had a typo (audit 2026-11-10, 2.9). The dashboard's
+// waters because a PUT had a typo. The dashboard's
 // automation toggle writes {"enabled": true} explicitly.
 func (s *Service) Enabled() bool {
 	raw, ok, err := s.settings.Get("automation")
 	if err != nil || !ok {
 		return false
 	}
-	var v struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if json.Unmarshal([]byte(raw), &v) != nil || v.Enabled == nil {
-		return false
-	}
-	return *v.Enabled
+	v, _ := decodeSetting(raw)
+	return v.Enabled
 }
 
 // MaintenanceActive reports the system maintenance switch (settings key
@@ -142,38 +121,26 @@ func (s *Service) MaintenanceActive() bool {
 	if err != nil || !ok {
 		return false
 	}
-	var v struct {
-		Active *bool `json:"active"`
-	}
-	if json.Unmarshal([]byte(raw), &v) != nil || v.Active == nil {
-		return false
-	}
-	return *v.Active
+	return decodeMaintenance(raw).Active
 }
 
 // wateringWindow reads the optional morning window from the "automation"
 // settings key: {"watering_window": {"start": "07:45", "end": "11:00"}}.
 // Moisture-triggered soaks are only ENQUEUED inside [start, end) local time;
-// a shelf that goes dry in the evening waits for the next morning (Austin,
-// 2026-11-10: "watering should always happen in the morning once lights are
-// on"). Schedules and manual runs are not gated. A missing or malformed
+// a shelf that goes dry in the evening waits for the next morning, so
+// watering happens once the lights are on. Schedules and manual runs are not gated. A missing or malformed
 // window means no gate. Minutes since local midnight; end < start wraps.
 func (s *Service) wateringWindow() (start, end int, ok bool) {
 	raw, found, err := s.settings.Get("automation")
 	if err != nil || !found {
 		return 0, 0, false
 	}
-	var v struct {
-		Window *struct {
-			Start string `json:"start"`
-			End   string `json:"end"`
-		} `json:"watering_window"`
-	}
-	if json.Unmarshal([]byte(raw), &v) != nil || v.Window == nil {
+	v, readable := decodeSetting(raw)
+	if !readable || v.WateringWindow == nil {
 		return 0, 0, false
 	}
-	start, err1 := parseHHMM(v.Window.Start)
-	end, err2 := parseHHMM(v.Window.End)
+	start, err1 := clock.ParseHHMM(v.WateringWindow.Start)
+	end, err2 := clock.ParseHHMM(v.WateringWindow.End)
 	if err1 != nil || err2 != nil || start == end {
 		return 0, 0, false
 	}
@@ -181,11 +148,7 @@ func (s *Service) wateringWindow() (start, end int, ok bool) {
 }
 
 func inWindow(now time.Time, start, end int) bool {
-	m := now.Local().Hour()*60 + now.Local().Minute()
-	if start < end {
-		return m >= start && m < end
-	}
-	return m >= start || m < end // wraps midnight
+	return clock.InWindow(clock.MinuteOfDay(now.Local()), start, end)
 }
 
 // enabledZones maps zone_key → enabled. A disabled shelf (e.g. its plant
@@ -216,7 +179,7 @@ func (s *Service) Tick() {
 	// Catch-up window is capped at two ticks. A bigger gap is a clock jump
 	// (NTP sync after a cold boot with a lagging RTC) or a stall, and every
 	// schedule minute inside it is a missed run, not a backlog to water
-	// through now (§11.2; audit 2026-11-10, 2.10).
+	// through now (§11.2).
 	if limit := 2 * s.interval; now.Sub(last) > limit {
 		s.events.Warn("schedule_catchup_skipped",
 			fmt.Sprintf("clock advanced %s since the last check; schedules in that gap are skipped",
@@ -240,83 +203,6 @@ func (s *Service) Tick() {
 	s.evaluateMoistureRules(now, enabled)
 }
 
-// --- scheduled irrigation ---
-
-func (s *Service) evaluateSchedules(last, now time.Time, enabled map[string]bool) {
-	rows, err := s.schedules.ListByType("irrigation")
-	if err != nil {
-		s.log.Error().Err(err).Msg("automation: cannot list irrigation schedules")
-		return
-	}
-	for _, row := range rows {
-		if !row.Enabled {
-			continue
-		}
-		var rule ScheduleRule
-		if err := json.Unmarshal([]byte(row.RuleJSON), &rule); err != nil {
-			s.log.Error().Err(err).Str("schedule", row.ScheduleKey).Msg("automation: bad schedule rule")
-			continue
-		}
-		if !enabled[rule.ZoneKey] {
-			continue // shelf disabled — skip quietly
-		}
-		if !fires(rule, row.Timezone, last, now) {
-			continue
-		}
-		pos, err := s.engine.Enqueue(irrigation.Request{
-			ZoneKey:         rule.ZoneKey,
-			DurationSeconds: rule.DurationSeconds,
-			TriggerType:     "schedule",
-			TriggerSource:   row.ScheduleKey,
-			Reason:          "scheduled irrigation " + row.ScheduleKey,
-		})
-		if err != nil {
-			s.events.Warn("schedule_run_blocked",
-				fmt.Sprintf("schedule %s could not run: %s", row.ScheduleKey, err.Error()),
-				"schedule", map[string]any{"schedule": row.ScheduleKey, "zone": rule.ZoneKey})
-			continue
-		}
-		s.events.Info("schedule_run",
-			fmt.Sprintf("schedule %s queued zone %s for %ds (position %d)",
-				row.ScheduleKey, rule.ZoneKey, rule.DurationSeconds, pos),
-			"schedule", map[string]any{"schedule": row.ScheduleKey, "zone": rule.ZoneKey})
-	}
-}
-
-// fires reports whether any minute boundary in (last, now] matches the rule.
-func fires(rule ScheduleRule, timezone string, last, now time.Time) bool {
-	loc, err := time.LoadLocation(timezone)
-	if err != nil {
-		loc = time.UTC
-	}
-	target, err := parseHHMM(rule.StartTime)
-	if err != nil {
-		return false
-	}
-	// Walk minute boundaries from the first after `last` through `now`.
-	m := last.In(loc).Truncate(time.Minute).Add(time.Minute)
-	for ; !m.After(now.In(loc)); m = m.Add(time.Minute) {
-		if m.Hour()*60+m.Minute() != target {
-			continue
-		}
-		if len(rule.Days) > 0 {
-			day := strings.ToLower(m.Weekday().String()[:3])
-			found := false
-			for _, d := range rule.Days {
-				if strings.ToLower(d) == day {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		return true
-	}
-	return false
-}
-
 // --- moisture-triggered irrigation ---
 
 func (s *Service) evaluateMoistureRules(now time.Time, enabled map[string]bool) {
@@ -336,6 +222,8 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	}
 	latest, err := s.readings.Latest(rule.SensorKey)
 	if err != nil {
+		s.blockOnce(rule.ZoneKey, "reading_unreadable",
+			fmt.Sprintf("zone %s moisture automation paused: the latest reading of %s could not be read: %v", rule.ZoneKey, rule.SensorKey, err))
 		return
 	}
 
@@ -344,7 +232,7 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	const staleAfter = 5 * time.Minute
 	fresh := latest != nil && now.Sub(latest.ReadAt) <= staleAfter
 	if !fresh {
-		if rule.SensorOfflineBehavior == "lockout" {
+		if rule.SensorOfflineBehavior == storage.OfflineLockout {
 			s.blockOnce(rule.ZoneKey, "sensor_offline",
 				fmt.Sprintf("zone %s moisture automation locked out: sensor %s has no recent reading",
 					rule.ZoneKey, rule.SensorKey))
@@ -353,7 +241,7 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	}
 
 	// A probe pulled out of its pot reads ~0 % — that is air, not a dry
-	// shelf, and must never start a soak (Austin, 2026-11-11).
+	// shelf, and must never start a soak.
 	if latest.Quality == storage.QualityOutOfMedia {
 		s.blockOnce(rule.ZoneKey, "probe_out_of_media",
 			fmt.Sprintf("zone %s moisture automation paused: probe %s is out of its pot", rule.ZoneKey, rule.SensorKey))
@@ -396,8 +284,15 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	// e-stop, and pump lockouts are enforced by the safety supervisor and
 	// the engine's precheck; they don't need re-implementing here.)
 	if rule.MinimumIntervalMinutes > 0 {
-		lastCycle, err := s.cycles.LastWateredForZone(rule.ZoneID)
-		if err == nil && lastCycle != nil {
+		lastCycle, err := s.cycles.LastAttemptForZone(rule.ZoneID)
+		if err != nil {
+			// Fail safe, as enabledZones does: a guard that cannot be
+			// checked holds the soak rather than risk watering twice.
+			s.blockOnce(rule.ZoneKey, "guard_unreadable",
+				fmt.Sprintf("zone %s below moisture threshold but its last cycle could not be read; holding: %v", rule.ZoneKey, err))
+			return
+		}
+		if lastCycle != nil {
 			nextAllowed := lastCycle.StartedAt.Add(time.Duration(rule.MinimumIntervalMinutes) * time.Minute)
 			if now.Before(nextAllowed) {
 				s.blockOnce(rule.ZoneKey, "min_interval",
@@ -410,8 +305,13 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	if rule.MaxCyclesPerDay != nil {
 		// Rolling 24h window; counts only moisture-triggered cycles —
 		// manual runs are the grower's business.
-		n, err := s.cycles.CountCyclesSince(rule.ZoneID, "moisture_threshold", now.Add(-24*time.Hour))
-		if err == nil && n >= *rule.MaxCyclesPerDay {
+		n, err := s.cycles.CountCyclesSince(rule.ZoneID, storage.TriggerMoisture, now.Add(-24*time.Hour))
+		if err != nil {
+			s.blockOnce(rule.ZoneKey, "guard_unreadable",
+				fmt.Sprintf("zone %s below moisture threshold but its cycle count could not be read; holding: %v", rule.ZoneKey, err))
+			return
+		}
+		if n >= *rule.MaxCyclesPerDay {
 			s.blockOnce(rule.ZoneKey, "max_cycles",
 				fmt.Sprintf("zone %s below moisture threshold but at its daily limit (%d cycles/24h)",
 					rule.ZoneKey, *rule.MaxCyclesPerDay))
@@ -422,7 +322,7 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	pos, err := s.engine.Enqueue(irrigation.Request{
 		ZoneKey:         rule.ZoneKey,
 		DurationSeconds: rule.RunDurationSeconds,
-		TriggerType:     "moisture_threshold",
+		TriggerType:     storage.TriggerMoisture,
 		TriggerSource:   rule.SensorKey,
 		Reason:          fmt.Sprintf("moisture %.1f below threshold %.1f", latest.Value, rule.TriggerBelow),
 	})
@@ -436,11 +336,11 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	s.awaitingRecovery[rule.ZoneKey] = true
 	s.mu.Unlock()
 	s.clearBlock(rule.ZoneKey)
-	s.events.Info("moisture_trigger",
+	s.events.Info(eventlog.EventMoistureTrigger,
 		fmt.Sprintf("zone %s moisture %.1f fell below %.1f; irrigation queued (%ds, position %d)",
 			rule.ZoneKey, latest.Value, rule.TriggerBelow, rule.RunDurationSeconds, pos),
 		"system", map[string]any{
-			"zone": rule.ZoneKey, "sensor": rule.SensorKey, "value": latest.Value,
+			eventlog.DetailZone: rule.ZoneKey, "sensor": rule.SensorKey, "value": latest.Value,
 			"threshold": rule.TriggerBelow, "duration_seconds": rule.RunDurationSeconds,
 		})
 }
@@ -453,7 +353,7 @@ func (s *Service) blockOnce(zoneKey, reason, message string) {
 	s.lastBlock[zoneKey] = reason
 	s.mu.Unlock()
 	if changed {
-		s.events.Warn("moisture_trigger_blocked", message, "system", map[string]any{"zone": zoneKey})
+		s.events.Warn(eventlog.EventMoistureBlocked, message, "system", map[string]any{eventlog.DetailZone: zoneKey})
 	}
 }
 
@@ -461,12 +361,4 @@ func (s *Service) clearBlock(zoneKey string) {
 	s.mu.Lock()
 	delete(s.lastBlock, zoneKey)
 	s.mu.Unlock()
-}
-
-func parseHHMM(v string) (int, error) {
-	t, err := time.Parse("15:04", v)
-	if err != nil {
-		return 0, fmt.Errorf("time %q must be HH:MM (24h)", v)
-	}
-	return t.Hour()*60 + t.Minute(), nil
 }

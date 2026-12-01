@@ -7,15 +7,16 @@ import (
 	"propagation-controller/internal/version"
 )
 
-// handleHealth implements GET /api/v1/health (spec §15.1). Subsystems that
-// don't exist yet in Phase 0 report "not_started" rather than lying with "ok".
+// handleHealth implements GET /api/v1/health (spec §15.1): database, relay
+// board, Modbus bus and safety supervisor status, plus version and uptime.
+// "status" is "degraded" when any of the first three is unhealthy.
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	dbStatus := "ok"
-	if err := s.db.PingContext(r.Context()); err != nil {
+	if err := s.DB.PingContext(r.Context()); err != nil {
 		dbStatus = "error"
 	}
-	relayHealth := s.mgr.ControllerHealth(r.Context())
-	busHealth := s.sensors.BusHealth(r.Context())
+	relayHealth := s.Manager.ControllerHealth(r.Context())
+	busHealth := s.Sensors.BusHealth(r.Context())
 
 	healthy := func(status string) bool { return status == "online" || status == "simulated" }
 	status := "ok"
@@ -31,8 +32,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"database":          dbStatus,
 		"relay_controller":  relayHealth.Status,
 		"modbus_bus":        busHealth.Status,
-		"scheduler":         "running",
-		"safety_supervisor": s.safety.HealthStatus(),
-		"simulation":        s.simulation,
+		"safety_supervisor": s.Safety.HealthStatus(),
+		"simulation":        s.Simulation,
 	})
 }
