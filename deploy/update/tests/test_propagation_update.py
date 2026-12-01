@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -18,6 +19,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("propagation_update", os.path.join(HERE, "..", "propagation-update.py"))
 upd = importlib.util.module_from_spec(spec)
+# @dataclass looks its module up in sys.modules, so register it before running.
+sys.modules[spec.name] = upd
 spec.loader.exec_module(upd)  # channel() falls back to the defaults off the unit
 
 
