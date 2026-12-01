@@ -46,7 +46,7 @@ jobs:
           python -m pytest tools/tests
           python -m pytest deploy/update/tests
       - name: Species-sync tests
-        run: node --test tools/species-sync
+        run: node --test tools/species-sync/*.test.mjs
       - name: Linux binaries
         run: |
           SHA=$(git rev-parse --short HEAD)
