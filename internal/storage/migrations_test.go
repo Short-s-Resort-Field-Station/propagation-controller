@@ -127,3 +127,50 @@ func TestMigration014AddsRequestedBy(t *testing.T) {
 		t.Errorf("scheduled cycle requested_by = %q, want NULL", *c.RequestedBy)
 	}
 }
+
+// TestMigration015DropsCameraTables: on a database from before the split, with
+// the camera tables and rows in them, the migration removes the tables and the
+// cameras' settings row and leaves the other settings alone. On a fresh
+// database (no camera tables) it is a no-op.
+func TestMigration015DropsCameraTables(t *testing.T) {
+	db := openTestDB(t)
+	for _, stmt := range []string{
+		`DELETE FROM schema_migrations WHERE version = 15`,
+		`CREATE TABLE vision_cameras (camera_key TEXT PRIMARY KEY)`,
+		`CREATE TABLE vision_devices (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE vision_captures (id INTEGER PRIMARY KEY, camera_key TEXT)`,
+		`CREATE TABLE vision_observations (id INTEGER PRIMARY KEY, capture_id INTEGER NOT NULL REFERENCES vision_captures(id) ON DELETE CASCADE)`,
+		`CREATE TABLE vision_alerts (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE vision_labels (capture_id INTEGER PRIMARY KEY REFERENCES vision_captures(id) ON DELETE CASCADE)`,
+		`CREATE TABLE vision_measures (id INTEGER PRIMARY KEY)`,
+		`CREATE TABLE vision_assessments (capture_id INTEGER PRIMARY KEY REFERENCES vision_captures(id) ON DELETE CASCADE)`,
+		`INSERT INTO vision_captures (id, camera_key) VALUES (1, 'shelf-2')`,
+		`INSERT INTO vision_labels (capture_id) VALUES (1)`,
+		`INSERT INTO vision_assessments (capture_id) VALUES (1)`,
+		`INSERT INTO settings (key, value_json) VALUES ('vision', '{}'), ('keep_me', '1')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	if err := Migrate(db); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'vision_%'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("camera tables left: %d (%v)", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM settings WHERE key = 'vision'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("vision settings rows left: %d (%v)", n, err)
+	}
+	if err := db.QueryRow(`SELECT COUNT(*) FROM settings WHERE key = 'keep_me'`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("other settings must stay: %d (%v)", n, err)
+	}
+
+	// Fresh database: applies cleanly with nothing to drop.
+	if err := Migrate(openTestDB(t)); err != nil {
+		t.Fatalf("fresh migrate: %v", err)
+	}
+}
