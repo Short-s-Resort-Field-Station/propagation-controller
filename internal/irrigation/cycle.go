@@ -74,12 +74,22 @@ func (e *Engine) runCycle(ctx context.Context, req *Request) {
 	// A fresh flood supersedes any purge still pending from the last one.
 	e.cancelPurge(zone.ZoneKey)
 
+	// One shelf floods at a time: a valve left open on another shelf (a raw
+	// relay command, a cycle that died) would take water from this flood.
+	if err := e.closeOtherValves(ctx, zone); err != nil {
+		e.finish(cycleID, zone, nil, ResultFailed, "", err.Error())
+		return
+	}
+
 	// --- open valve, then pump: never pump against a closed manifold ---
 	e.setState(StateOpeningValve)
 	// Valve backstop timeout: even if this process dies mid-cycle, the relay
 	// timer closes the valve.
 	valveBackstop := duration + zcfg.DrainSeconds + 30
 	if err := e.relayOnChecked(ctx, valveCh, valveBackstop); err != nil {
+		// The command may have reached the board even though it reported
+		// failure; a valve nobody is timing must not stay open.
+		e.relayOff(ctx, valveCh, "valve open failed; making sure it is closed")
 		e.finish(cycleID, zone, nil, ResultFailed, "", "valve open failed: "+err.Error())
 		return
 	}
@@ -91,6 +101,10 @@ func (e *Engine) runCycle(ctx context.Context, req *Request) {
 	// outage) is an orphan it may switch off.
 	e.safety.SetPumpExpected(true)
 	if err := e.relayOnChecked(ctx, devices.PumpChannel, pumpBackstop); err != nil {
+		// A pump-on whose reply was lost may still have started the pump.
+		// Stop it before the valve closes, or it runs against a closed
+		// manifold until the supervisor's runtime limit.
+		e.relayOff(ctx, devices.PumpChannel, "pump start failed; making sure it is off")
 		e.safety.SetPumpExpected(false)
 		e.relayOff(ctx, valveCh, "cycle failed before pump start")
 		e.finish(cycleID, zone, nil, ResultFailed, "", "pump start failed: "+err.Error())
@@ -388,6 +402,35 @@ func (e *Engine) relayOnChecked(ctx context.Context, channel, timeoutSeconds int
 	}
 	_, err := e.mgr.SetRelay(ctx, channel, relay.On, "system", "irrigation cycle", timeoutSeconds)
 	return err
+}
+
+// closeOtherValves closes any other shelf's valve that reads open before this
+// shelf floods. A valve that cannot be read is left alone (the supervisor owns
+// an unreachable board); one that reads open and will not close fails the cycle.
+func (e *Engine) closeOtherValves(ctx context.Context, zone *storage.Zone) error {
+	zones, err := e.zones.List()
+	if err != nil {
+		return nil // the flood's own checks still apply
+	}
+	for _, other := range zones {
+		ch := other.ValveRelayChannel
+		if other.ZoneKey == zone.ZoneKey || ch == zone.ValveRelayChannel {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		info, err := e.mgr.GetRelay(readCtx, ch)
+		cancel()
+		if err != nil || info.State != relay.On {
+			continue
+		}
+		e.events.Warn("irrigation_other_valve_closed",
+			fmt.Sprintf("zone %s valve was open when zone %s was about to flood; closing it so one shelf floods at a time", other.ZoneKey, zone.ZoneKey),
+			"system", map[string]any{eventlog.DetailZone: other.ZoneKey})
+		if err := e.relayOff(ctx, ch, "another shelf is about to flood"); err != nil {
+			return fmt.Errorf("zone %s valve is open and would not close: %w", other.ZoneKey, err)
+		}
+	}
+	return nil
 }
 
 // relayOff turns a cycle's relay off. It must work after the cycle was

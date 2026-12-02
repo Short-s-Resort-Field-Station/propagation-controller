@@ -100,6 +100,7 @@ type Supervisor struct {
 	relayDown    bool
 	dbErrors     int
 	onEstop      func(context.Context)
+	onReset      []func()
 }
 
 // Deps is what a Supervisor watches and acts through. Interval <= 0 means
@@ -196,6 +197,22 @@ func (s *Supervisor) UpdateConfig(cfg Config) error {
 	return nil
 }
 
+// Config returns the limits in force.
+func (s *Supervisor) Config() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cfg
+}
+
+// OnReset registers a hook run after an emergency stop is reset. The lights
+// and fans use it to go back to what their schedule or override says: the
+// stop switched them off behind their backs, and they only act on changes.
+func (s *Supervisor) OnReset(fn func()) {
+	s.mu.Lock()
+	s.onReset = append(s.onReset, fn)
+	s.mu.Unlock()
+}
+
 // OnEmergencyStop registers a hook run on every e-stop, before the relays
 // are forced: the irrigation engine uses it to abort the active cycle and
 // clear the queue so it does not sit "draining" against a closed valve.
@@ -290,6 +307,16 @@ func (s *Supervisor) EmergencyStop(ctx context.Context, actor, reason string) {
 // asked, if any, comes from ctx.
 func (s *Supervisor) Reset(ctx context.Context, actor string) error {
 	person := devices.RequesterFrom(ctx)
+	wasStopped, hooks, err := s.resetLocked(actor, person)
+	if err == nil && wasStopped {
+		for _, fn := range hooks {
+			fn()
+		}
+	}
+	return err
+}
+
+func (s *Supervisor) resetLocked(actor, person string) (wasStopped bool, hooks []func(), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var latched []string
@@ -299,8 +326,9 @@ func (s *Supervisor) Reset(ctx context.Context, actor string) error {
 		}
 	}
 	if !s.estop.Active && len(latched) == 0 {
-		return fmt.Errorf("nothing to reset: no emergency stop and no latched lockout")
+		return false, nil, fmt.Errorf("nothing to reset: no emergency stop and no latched lockout")
 	}
+	wasStopped, hooks = s.estop.Active, s.onReset
 	if s.estop.Active {
 		s.estop = EstopState{}
 		s.events.Info("emergency_stop_reset", "emergency stop reset; automation may resume", actor,
@@ -312,7 +340,7 @@ func (s *Supervisor) Reset(ctx context.Context, actor string) error {
 			eventlog.WithUser(map[string]any{eventlog.DetailLockout: key}, person))
 	}
 	s.persistStateLocked()
-	return nil
+	return wasStopped, hooks, nil
 }
 
 // ClearLockout clears one manual lockout. The person who asked, if any,

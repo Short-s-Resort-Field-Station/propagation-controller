@@ -7,7 +7,6 @@ import (
 	"sort"
 
 	"propagation-controller/internal/automation"
-	"propagation-controller/internal/safety"
 )
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +84,10 @@ func badSetting(key string, err error) (int, error) {
 }
 
 func (s *Server) putSafetySetting(raw json.RawMessage) (int, error) {
-	var cfg safety.Config
+	// Start from the limits in force, so a field left out keeps its value. A
+	// bare struct would read a missing min_reservoir_level as 0 and a missing
+	// reservoir_offline_lockout as false, quietly switching protection off.
+	cfg := s.Safety.Config()
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return badSetting("safety", err)
 	}

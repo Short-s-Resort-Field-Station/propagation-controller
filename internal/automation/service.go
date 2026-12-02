@@ -46,6 +46,9 @@ type Service struct {
 	// awaitingRecovery implements hysteresis: once a zone triggers, it stays
 	// ineligible until the reading rises above recovered_above.
 	awaitingRecovery map[string]bool
+	// awaitingSince is when each waiting zone triggered, so the rule can
+	// find the watering it asked for and see how it ended.
+	awaitingSince map[string]time.Time
 	// lastBlock de-duplicates "blocked" events per zone.
 	lastBlock map[string]string
 }
@@ -73,7 +76,7 @@ func NewService(d Deps) *Service {
 		engine: d.Engine, zones: d.Zones, cycles: d.Cycles, rules: d.Rules, readings: d.Readings,
 		schedules: d.Schedules, settings: d.Settings, events: d.Events, log: d.Log,
 		interval: interval, nowFn: time.Now,
-		awaitingRecovery: map[string]bool{}, lastBlock: map[string]string{},
+		awaitingRecovery: map[string]bool{}, awaitingSince: map[string]time.Time{}, lastBlock: map[string]string{},
 	}
 }
 
@@ -263,8 +266,14 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 			s.awaitingRecovery[rule.ZoneKey] = false
 			s.mu.Unlock()
 			s.clearBlock(rule.ZoneKey)
+			return
 		}
-		return
+		// Still dry. Waiting for a recovery that is not coming would leave the
+		// shelf unwatered for good, so the wait ends when the watering it
+		// asked for never ran, did not finish, or finished long ago.
+		if !s.recoveryOverdue(rule, now) {
+			return
+		}
 	}
 
 	if latest.Value >= rule.TriggerBelow {
@@ -334,6 +343,7 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 	}
 	s.mu.Lock()
 	s.awaitingRecovery[rule.ZoneKey] = true
+	s.awaitingSince[rule.ZoneKey] = now
 	s.mu.Unlock()
 	s.clearBlock(rule.ZoneKey)
 	s.events.Info(eventlog.EventMoistureTrigger,
@@ -343,6 +353,61 @@ func (s *Service) evaluateMoistureRule(rule storage.MoistureRule, now time.Time,
 			eventlog.DetailZone: rule.ZoneKey, "sensor": rule.SensorKey, "value": latest.Value,
 			"threshold": rule.TriggerBelow, "duration_seconds": rule.RunDurationSeconds,
 		})
+}
+
+// How long a shelf that is still dry waits before the moisture rule may try
+// again: after a watering that never ran or did not finish, and after one
+// that finished but did not bring the reading back up.
+const (
+	retryAfterUnfinished   = 10 * time.Minute
+	retryAfterNotRecovered = 6 * time.Hour
+)
+
+// recoveryOverdue ends a zone's wait-for-recovery when that recovery cannot
+// be expected any more, and reports whether it did. The watering the rule
+// queued may have been refused, aborted (reservoir low, a stop, a fault) or
+// dropped from the queue: then no water arrived and the shelf must be tried
+// again. Or it completed and the probe still reads dry hours later: then the
+// rule may water again, within its own interval and daily limits. Each case
+// is logged, so a shelf that keeps needing this is visible.
+func (s *Service) recoveryOverdue(rule storage.MoistureRule, now time.Time) bool {
+	if s.engine.ZoneState(rule.ZoneKey) != "ready" {
+		return false // queued or running: wait for it
+	}
+	s.mu.Lock()
+	since := s.awaitingSince[rule.ZoneKey]
+	s.mu.Unlock()
+	last, err := s.cycles.LastByTriggerForZone(rule.ZoneID, storage.TriggerMoisture)
+	if err != nil {
+		return false
+	}
+	var why string
+	switch {
+	case last == nil || last.StartedAt.Before(since.Add(-time.Minute)):
+		if now.Sub(since) < retryAfterUnfinished {
+			return false
+		}
+		why = "the watering it queued never ran"
+	case last.EndedAt == nil:
+		return false
+	case last.Result != storage.CycleComplete:
+		if now.Sub(*last.EndedAt) < retryAfterUnfinished {
+			return false
+		}
+		why = "its last watering ended " + last.Result
+	default:
+		if now.Sub(*last.EndedAt) < retryAfterNotRecovered {
+			return false
+		}
+		why = fmt.Sprintf("the reading has not recovered %s after a completed watering", retryAfterNotRecovered)
+	}
+	s.mu.Lock()
+	s.awaitingRecovery[rule.ZoneKey] = false
+	s.mu.Unlock()
+	s.events.Warn("moisture_retry",
+		fmt.Sprintf("zone %s is still below its moisture threshold and %s; the moisture rule may water it again", rule.ZoneKey, why),
+		"system", map[string]any{eventlog.DetailZone: rule.ZoneKey, "sensor": rule.SensorKey})
+	return true
 }
 
 // blockOnce emits a warning event only when the block reason changes, so a

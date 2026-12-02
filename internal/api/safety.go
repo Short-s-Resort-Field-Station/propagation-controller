@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -18,7 +19,10 @@ func (s *Server) handleEmergencyStop(w http.ResponseWriter, r *http.Request) {
 	// Body optional: an emergency stop must work from a bare curl.
 	readOptionalJSON(w, r, &req)
 	actor := stopActor(req.Actor)
-	s.Safety.EmergencyStop(r.Context(), actor, req.Reason)
+	// An emergency stop is carried out in full even if the request is dropped.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), stopTimeout)
+	defer cancel()
+	s.Safety.EmergencyStop(ctx, actor, req.Reason)
 	writeJSON(w, http.StatusOK, s.Safety.Status(r.Context()))
 }
 

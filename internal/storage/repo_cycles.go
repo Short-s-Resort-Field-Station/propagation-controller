@@ -184,6 +184,24 @@ func (r *CycleRepo) lastCycle(zoneID int64, where string) (*Cycle, error) {
 	return &c, nil
 }
 
+// LastByTriggerForZone is the most recent cycle on this shelf started by one
+// kind of trigger (storage.TriggerMoisture, say), refused attempts included.
+// The moisture rule uses it to learn what became of the watering it asked for.
+func (r *CycleRepo) LastByTriggerForZone(zoneID int64, triggerType string) (*Cycle, error) {
+	c, err := scanCycle(r.db.QueryRow(
+		`SELECT `+cycleColumns+` FROM irrigation_cycles c
+		 JOIN irrigation_zones z ON z.id = c.zone_id
+		 WHERE c.zone_id = ? AND c.trigger_type = ?
+		 ORDER BY c.started_at DESC, c.id DESC LIMIT 1`, zoneID, triggerType))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
 // LastForZone is the most recent cycle of any kind on this shelf, refused
 // attempts included.
 func (r *CycleRepo) LastForZone(zoneID int64) (*Cycle, error) {

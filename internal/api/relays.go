@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -47,12 +48,19 @@ func stopActor(raw string) string {
 	return raw
 }
 
+// stopTimeout bounds a stop that no longer depends on the request staying open.
+const stopTimeout = 30 * time.Second
+
 const badActor = "actor must be api, manual_web, or manual_touch"
 
 // makeSafe stops any cycle, then forces every relay off: irrigation first
 // so the state machine does not fight the all-off. ctx carries the person
 // who asked, if anyone did.
 func (s *Server) makeSafe(ctx context.Context, actor, reason string) error {
+	// A stop must run to the end even if the browser that asked goes away
+	// half way through: keep who asked, drop the request's cancellation.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+	defer cancel()
 	s.Irrigation.StopAll(ctx, actor)
 	return s.Manager.AllOff(ctx, actor, reason)
 }

@@ -197,6 +197,15 @@ class CameUpHealthy(unittest.TestCase):
             self.assertTrue(upd.came_up_healthy("abc1234"))
         self.assertEqual(sleep.call_count, 3)
 
+    def test_degraded_before_and_after_counts_as_up(self):
+        # A hardware fault the new build cannot cure must not cause a rollback
+        # and a fresh install every ten minutes.
+        with mock.patch.object(upd.time, "sleep"), mock.patch.object(upd, "log"), \
+                mock.patch.object(upd, "running_build", return_value=("abc1234-202611300000", "degraded")):
+            self.assertTrue(upd.came_up_healthy("abc1234", "degraded"))
+            self.assertFalse(upd.came_up_healthy("abc1234", "ok"))
+            self.assertFalse(upd.came_up_healthy("abc1234"))
+
     def test_false_after_the_whole_window(self):
         with mock.patch.object(upd.time, "sleep") as sleep, mock.patch.object(upd, "log"), \
                 mock.patch.object(upd, "running_build", return_value=("0000000-1", "ok")):

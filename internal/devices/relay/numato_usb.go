@@ -181,6 +181,11 @@ func (n *NumatoUSB) SetChannel(ctx context.Context, channel int, state State) er
 	default:
 		return fmt.Errorf("cannot set relay to state %q", state)
 	}
+	if state == Off {
+		// Turning a relay off must never be refused because whoever asked
+		// has gone away: a cancelled request still closes the valve.
+		ctx = context.WithoutCancel(ctx)
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	_, err := n.execLocked(ctx, fmt.Sprintf("relay %s %d", verb, channel-1))
@@ -268,21 +273,23 @@ func (n *NumatoUSB) execRawLocked(ctx context.Context, cmd string) (string, erro
 	if n.port == nil {
 		return "", errors.New("relay serial port not open")
 	}
+	// A request that is already cancelled sends nothing. Once the command is
+	// on the wire the board acts on it, so from here the reply is always read
+	// to its prompt: giving up half way would report a relay that did switch
+	// as a failure, and leave its reply in the buffer for the next command to
+	// read as its own.
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if _, err := n.port.Write([]byte(cmd + "\r")); err != nil {
 		n.recordError(err)
 		return "", errPortIO{fmt.Errorf("write %q: %w", cmd, err)}
 	}
 
 	deadline := time.Now().Add(numatoCommandTimeout)
-	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
-		deadline = d
-	}
 	var buf bytes.Buffer
 	chunk := make([]byte, 256)
 	for {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
 		nRead, err := n.port.Read(chunk)
 		if err != nil && !errors.Is(err, io.EOF) {
 			n.recordError(err)

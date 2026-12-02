@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -152,6 +153,15 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 					return
 				}
 			}
+			if user == nil && !ungatedRead(r.URL.Path) {
+				release := s.enterAnonymousRead(r)
+				if release == nil {
+					w.Header().Set("Retry-After", "5")
+					writeError(w, http.StatusServiceUnavailable, "the unit is busy; try again in a moment")
+					return
+				}
+				defer release()
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -239,15 +249,23 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	client, now := clientAddress(r), time.Now()
+	if !s.logins.allowed(client, now) {
+		w.Header().Set("Retry-After", "900")
+		writeError(w, http.StatusTooManyRequests, "too many sign-in attempts; wait 15 minutes and try again")
+		return
+	}
 	user, token, err := s.Auth.Login(req.Username, req.Password)
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, auth.ErrBadLogin) {
 			status = http.StatusUnauthorized
+			s.logins.failed(client, now)
 		}
 		writeError(w, status, err.Error())
 		return
 	}
+	s.logins.succeeded(client)
 	s.setSessionCookie(w, r, token, int(auth.SessionTTL.Seconds()))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user": requestUser{Username: user.Username, Role: user.Role},

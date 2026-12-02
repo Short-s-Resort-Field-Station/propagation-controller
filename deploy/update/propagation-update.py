@@ -269,13 +269,25 @@ def run_install(tmp: str, tag: str) -> bool:
     return True
 
 
-def came_up_healthy(want: str) -> bool:
-    """Whether the new controller build answers healthy within the window."""
+def came_up_healthy(want: str, before: str | None = None) -> bool:
+    """Whether the new controller build answers healthy within the window.
+
+    `before` is the health the unit reported before the install. A unit that
+    was already "degraded" (a sensor bus or relay board down: a hardware
+    fault a new build cannot cure) counts as up when the new build answers
+    "degraded" too. Otherwise the update would be rolled back and tried again
+    every ten minutes, restarting the daemon twice each time, for as long as
+    the fault lasted."""
     for _ in range(HEALTH_CHECKS):
         time.sleep(HEALTH_INTERVAL)
         build, status = running_build()
-        if same_build(build, want) and status == "ok":
+        if not same_build(build, want):
+            continue
+        if status == "ok":
             log(f"update complete: running {build}")
+            return True
+        if status == "degraded" and before == "degraded":
+            log(f"update complete: running {build}; the unit is degraded, as it was before the update")
             return True
     return False
 
@@ -303,11 +315,12 @@ def install_controller(comp: Component, rel: dict, want: str) -> int:
     if missing:
         log(f"[{comp.name}] release is missing assets {missing}; skipping")
         return 0
+    _, before = running_build()
     with tempfile.TemporaryDirectory(prefix="propagation-update-") as tmp:
         if not download_verified(tmp, assets, comp.token) or not run_install(tmp, tag):
             return 1
     # Post-install: the new build must answer healthy in time, else roll back.
-    if came_up_healthy(want):
+    if came_up_healthy(want, before):
         return 0
     roll_back()
     return 1

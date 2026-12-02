@@ -142,7 +142,22 @@ type Service struct {
 	mu           sync.Mutex
 	override     *Override
 	lastExpected *bool
+	// pending is a relay change that was asked for and did not happen (the
+	// board refused, or safety blocked it). The tick tries it again, no more
+	// often than retryEvery, until it goes through or something newer
+	// replaces it: a failed lights-off must not leave the rack lit all night.
+	pending   *pendingSwitch
+	nextRetry time.Time
 }
+
+type pendingSwitch struct {
+	on            bool
+	actor, reason string
+}
+
+// retryEvery spaces out retries of a failed switch, so a board that is down
+// for an hour does not fill the event log.
+const retryEvery = time.Minute
 
 // NewService returns the rack lighting scheduler (relay LightsChannel).
 func NewService(d Deps) *Service { return newService(lightsInstance, d) }
@@ -277,7 +292,46 @@ func (s *Service) tick(ctx context.Context) {
 			reason = "override expired"
 		}
 		s.apply(ctx, *expected, "schedule", reason)
+		return
 	}
+	// Nothing new to do this tick: try again whatever did not go through.
+	s.mu.Lock()
+	retry := s.pending
+	due := retry != nil && !time.Now().Before(s.nextRetry)
+	s.mu.Unlock()
+	if due {
+		s.apply(ctx, retry.on, retry.actor, retry.reason)
+	}
+}
+
+// Reassert asks for the relay to be put back to what the override or the
+// schedule says, on the next tick. Called after an emergency stop is reset:
+// the stop switched the relay off without this service knowing.
+func (s *Service) Reassert() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.override != nil:
+		s.pending = &pendingSwitch{on: s.override.Mode == ModeOn, actor: s.override.Actor, reason: "restored after emergency stop reset"}
+	case s.lastExpected != nil:
+		s.pending = &pendingSwitch{on: *s.lastExpected, actor: "schedule", reason: "restored after emergency stop reset"}
+	default:
+		return
+	}
+	s.nextRetry = time.Time{}
+}
+
+// settle records how an attempted switch came out: a failure is kept for the
+// tick to retry, a success clears whatever was waiting.
+func (s *Service) settle(on bool, actor, reason string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.pending = nil
+		return
+	}
+	s.pending = &pendingSwitch{on: on, actor: actor, reason: reason}
+	s.nextRetry = time.Now().Add(retryEvery)
 }
 
 // apply switches the relay. It returns an error when the relay did not move
@@ -290,13 +344,18 @@ func (s *Service) apply(ctx context.Context, on bool, actor, reason string) erro
 	}
 	if err := s.safety.Authorize(s.inst.Channel, state); err != nil {
 		s.log.Warn().Err(err).Msg(s.inst.Label + ": command blocked by safety")
-		return fmt.Errorf("blocked by safety: %w", err)
+		err = fmt.Errorf("blocked by safety: %w", err)
+		s.settle(on, actor, reason, err)
+		return err
 	}
 	if _, err := s.mgr.SetRelay(ctx, s.inst.Channel, state, actor, reason, 0); err != nil {
 		s.events.Error(s.inst.Label+"_command_failed", s.inst.Label+" relay command failed", actor,
 			eventlog.WithUser(map[string]any{"error": err.Error()}, devices.RequesterFrom(ctx)))
-		return fmt.Errorf("relay did not switch: %w", err)
+		err = fmt.Errorf("relay did not switch: %w", err)
+		s.settle(on, actor, reason, err)
+		return err
 	}
+	s.settle(on, actor, reason, nil)
 	return nil
 }
 

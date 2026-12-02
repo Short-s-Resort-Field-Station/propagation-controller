@@ -5,6 +5,7 @@ package devices
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"propagation-controller/internal/devices/health"
 	"sync"
@@ -219,6 +220,13 @@ func (m *Manager) SetRelay(ctx context.Context, channel int, state relay.State,
 		"state": string(state), "actor": actor, "reason": reason, "success": err == nil,
 	})
 	if err != nil {
+		// An "on" that failed after it was sent may still have switched the
+		// relay (the reply was lost, not the command). Nobody now holds a
+		// timer for it, so make sure it ends up off. A request that was
+		// cancelled before anything was sent needs no such care.
+		if state == relay.On && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			m.offAfterFailedOn(channel, 1)
+		}
 		return previous, err
 	}
 
@@ -228,17 +236,70 @@ func (m *Manager) SetRelay(ctx context.Context, channel int, state relay.State,
 		delete(m.timers, channel)
 	}
 	if state == relay.On && timeoutSeconds > 0 {
-		m.timers[channel] = time.AfterFunc(time.Duration(timeoutSeconds)*time.Second, func() {
-			m.expireTimeout(channel, timeoutSeconds)
+		var t *time.Timer
+		t = time.AfterFunc(time.Duration(timeoutSeconds)*time.Second, func() {
+			// t is assigned under m.mu just below; read it the same way.
+			m.mu.Lock()
+			self := t
+			m.mu.Unlock()
+			m.expireTimeout(channel, timeoutSeconds, self)
 		})
+		m.timers[channel] = t
 	}
 	m.mu.Unlock()
 
 	return previous, nil
 }
 
-func (m *Manager) expireTimeout(channel int, timeoutSeconds int) {
+// failedOnRetries bounds how long the manager keeps trying to switch off a
+// relay whose "on" command failed: once every failedOnRetryEvery (a variable
+// so tests need not wait for it), this many times.
+const failedOnRetries = 12
+
+var failedOnRetryEvery = 5 * time.Second
+
+// offAfterFailedOn schedules an "off" for a channel whose "on" failed in a
+// way that may have left it on, and keeps trying while the board is
+// unreachable. A later command on the channel replaces it.
+func (m *Manager) offAfterFailedOn(channel, attempt int) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	if t, ok := m.timers[channel]; ok {
+		t.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(failedOnRetryEvery, func() {
+		m.mu.Lock()
+		if m.timers[channel] != t {
+			m.mu.Unlock()
+			return // a newer command owns the channel
+		}
+		delete(m.timers, channel)
+		m.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := m.SetRelay(ctx, channel, relay.Off, "system", "on command failed; making sure the relay is off", 0); err != nil {
+			if attempt < failedOnRetries {
+				m.offAfterFailedOn(channel, attempt+1)
+				return
+			}
+			m.events.Error("relay_failed_on_not_confirmed_off",
+				fmt.Sprintf("relay %d: an on command failed and the relay could not be confirmed off — check hardware", channel),
+				"system", map[string]any{"channel": channel, "error": err.Error()})
+		}
+	})
+	m.timers[channel] = t
+}
+
+// expireTimeout runs when a relay's timeout fires. self is the timer that
+// fired: if a newer command has replaced it, this one does nothing, so an old
+// timeout can never switch off a relay that was just turned on again.
+func (m *Manager) expireTimeout(channel int, timeoutSeconds int, self *time.Timer) {
+	m.mu.Lock()
+	if m.timers[channel] != self {
+		m.mu.Unlock()
+		return
+	}
 	delete(m.timers, channel)
 	m.mu.Unlock()
 

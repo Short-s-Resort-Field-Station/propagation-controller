@@ -241,6 +241,10 @@ func start(ctx context.Context, cfg config.Config, log zerolog.Logger) (_ *daemo
 		log.Error().Err(err).Msg("failed to seed fan schedule")
 	}
 	fanSvc.Start(ctx)
+	// An emergency stop switches fans (and, if so configured, lights) off;
+	// after the reset they return to their schedule or override.
+	supervisor.OnReset(lightSvc.Reassert)
+	supervisor.OnReset(fanSvc.Reassert)
 
 	// Phone notifications over Web Push: VAPID keys live
 	// in the data dir; subscriptions in the DB; nothing else to configure.

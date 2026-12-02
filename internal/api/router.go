@@ -27,6 +27,9 @@ import (
 type Server struct {
 	Deps
 	startedAt time.Time
+	// See limits.go.
+	logins         *loginLimiter
+	anonymousReads chan struct{}
 }
 
 type Deps struct {
@@ -69,7 +72,8 @@ func NewRouter(d Deps) http.Handler {
 
 // newRouter builds the route table; split from NewRouter so a test can walk it.
 func newRouter(d Deps) chi.Router {
-	s := &Server{Deps: d, startedAt: time.Now()}
+	s := &Server{Deps: d, startedAt: time.Now(), logins: newLoginLimiter(),
+		anonymousReads: make(chan struct{}, anonymousReadsAtOnce)}
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
