@@ -137,6 +137,10 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
         latched: ((safety && safety.lockouts) || []).filter((l) => l && l.auto === false).map((l) => l.key),
         reservoirFloor: (safety && safety.reservoir && safety.reservoir.min_level) || 20,
         log: buildLog(eventsResp),
+        // The raw rows too, so a screen can word them itself (v2 feed).
+        events: (eventsResp && eventsResp.events) || [],
+        // Each lockout with its own facts (key, reason, auto, since).
+        lockoutInfo: ((safety && safety.lockouts) || []).filter((l) => l && l.key),
         clock: now,
         lastSync: now,
         estop: !!(safety.emergency_stop && safety.emergency_stop.active),
@@ -262,6 +266,8 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
       emergencyStop: () => run('E-stop', api.emergencyStop(surface)),
       shutdown: () => run('Shut down', api.shutdown(surface)),
       safetyReset: () => run('Reset safety', api.safetyReset(surface)),
+      // Clear one latched lockout without resetting the rest (Steward).
+      clearLockout: (key) => run('Clear lockout', api.clearLockout(key, surface)),
       // change 2 (maintenance): system-wide suspend of irrigation automation.
       setMaintenance: (active) => run('Maintenance', api.setMaintenance(active)),
       // change 2 (per-shelf disable): manual override — pause/resume a shelf's
@@ -281,7 +287,9 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
               { name: fields.species, latin: fields.tag },
               ...(fields.species2 ? [{ name: fields.species2, latin: fields.tag2 || '' }] : []),
             ],
-            enabled: true,
+            // A paused shelf stays paused when only its settings change
+            // (v2 shelf page); the assign flow turns the shelf on.
+            enabled: fields.enabled != null ? !!fields.enabled : true,
             // live-edit (ebb-flow): drain-back time — valve holds open after pump stops.
             drain_seconds: (fields.drainMin != null ? fields.drainMin : 5) * 60,
             // Post-drain purge (2026-11-11): valve re-open after the drain, pump off.
@@ -302,8 +310,10 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
           const existing = await api.moistureControl(zoneKey).catch(() => null);
           const rule = existing && existing.trigger_below != null ? existing : null;
           const sensorKey = (rule && rule.sensor_key) || sensorKeyFor(n, zoneKey);
+          let ruleError = null;
           await api.putMoistureControl(zoneKey, {
-            enabled: rule ? rule.enabled : true,
+            // v2 shelf page: the shelf's own automatic-watering switch.
+            enabled: fields.ruleEnabled != null ? !!fields.ruleEnabled : (rule ? rule.enabled : true),
             sensor_key: sensorKey,
             trigger_below: fields.lo,
             recovered_above: fields.hi,
@@ -312,17 +322,21 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
             // existing rule's values (or the defaults).
             minimum_interval_minutes: fields.minIntervalMin != null ? fields.minIntervalMin
               : ((rule && rule.minimum_interval_minutes) || 240),
-            max_cycles_per_day: fields.maxCycles != null ? fields.maxCycles
+            // A caller that names maxCycles owns it: null means no daily cap.
+            max_cycles_per_day: 'maxCycles' in fields ? (fields.maxCycles == null ? null : fields.maxCycles)
               : ((rule && rule.max_cycles_per_day) || 4),
-            sensor_offline_behavior: (rule && rule.sensor_offline_behavior) || 'lockout',
+            sensor_offline_behavior: fields.offlineBehavior || (rule && rule.sensor_offline_behavior) || 'lockout',
           }).catch((e) => {
             // The assignment stands; the band simply isn't enforced yet.
+            ruleError = e;
             toast(`Moisture rule: ${e.message}`);
           });
           // Rules are cached; force them to reload with the next refresh.
           rulesDirtyRef.current = true; // survives an in-flight refresh returning early
           await refresh();
-          return true;
+          // 'partial' (still truthy for older callers): the shelf saved but
+          // its moisture rule did not, so a screen must not say "Saved".
+          return ruleError ? 'partial' : true;
         } catch (e) {
           toast(`Assign: ${e.message}`);
           return false;

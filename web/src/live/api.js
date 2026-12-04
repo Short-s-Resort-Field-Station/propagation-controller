@@ -98,6 +98,8 @@ export const api = {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
   }),
   logBatch: (id, body) => post(`/batches/${id}/log`, body),
+  // Removing a batch for good is a Steward's call; the daemon answers 204.
+  deleteBatch: (id) => reqEmpty(`/batches/${id}`, { method: 'DELETE' }),
   // Shelf cameras (2026-11-21): pictures and pot counts posted by a camera box.
   vision: () => req('/vision'),
   visionCaptures: (cameraKey, limit = 200) => req(`/vision/captures?camera=${encodeURIComponent(cameraKey)}&limit=${limit}`),
@@ -195,6 +197,9 @@ export const api = {
   // Hidden touch-screen power-down: stops cycles, relays off, then the OS halts.
   shutdown: (actor) => post('/system/shutdown', { actor, reason: 'shutdown from the screen' }),
   safetyReset: (actor) => post('/safety/reset', { actor }),
+  // Clear one latched lockout (Steward). Lockouts that track a live
+  // condition, like a low reservoir, refuse with 409 and clear themselves.
+  clearLockout: (key, actor) => post(`/safety/lockouts/${encodeURIComponent(key)}/clear`, { actor }),
 };
 
 // Downloads the browser fetches by itself (a link, not a call): the two sheets

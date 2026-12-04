@@ -206,7 +206,11 @@ export function buildShelves({ zonesResp, sensorsResp, lighting, relays, rules, 
         speciesId: cfg.species_id || '', profileId: cfg.profile_id || 0, stage: cfg.stage || '',
         // change 3: moisture guards (for round-tripping a shelf → saved profile).
         coolMin: rule ? rule.minimum_interval_minutes : null,
-        maxCycles: rule ? rule.max_cycles_per_day : null,
+        maxCycles: rule ? (rule.max_cycles_per_day ?? null) : null,
+        // v2 shelf page: the rule's own switch and what it does when the
+        // probe goes quiet (null when the shelf has no rule yet).
+        ruleEnabled: rule ? rule.enabled !== false : null,
+        offlineBehavior: rule ? (rule.sensor_offline_behavior || 'lockout') : null,
       },
       // A probe is "present" when its sensor is reporting, regardless of the
       // value — a probe in air legitimately reads 0.0 %VWC (bring-up 2026-11-09).
