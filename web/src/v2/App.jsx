@@ -121,6 +121,7 @@ export function App({ unit }) {
   const [showSignIn, setShowSignIn] = React.useState(false);
   const [askOut, setAskOut] = React.useState(false);
   const [estopAsk, setEstopAsk] = React.useState(false);
+  const [maintAsk, setMaintAsk] = React.useState(false);
   const [ok, setOk] = React.useState(null);
   const okTimer = React.useRef(0);
   const say = React.useCallback((text) => {
@@ -224,7 +225,7 @@ export function App({ unit }) {
             )}
             {state.maintenance && (
               <div className="banner warn" role="status"><span className="t"><b>Maintenance mode.</b> Automatic watering is paused. Lights keep running; watering by hand asks first.</span>
-                {maintGate.ok ? <a className="btn" href="#settings/safety">Resume</a> : <span className="why">{maintGate.why}</span>}</div>
+                {maintGate.ok ? <button type="button" className="btn" onClick={() => setMaintAsk(true)}>Resume</button> : <span className="why">{maintGate.why}</span>}</div>
             )}
           </div>
 
@@ -255,6 +256,8 @@ export function App({ unit }) {
         {showSignIn && <SignIn svc={svc} onClose={() => setShowSignIn(false)} onDone={(u) => { unit.onSignedIn(u); setShowSignIn(false); }} />}
         {askOut && <Confirm title="Sign out" body={`Sign out ${session ? session.name : ''}? Changes you have not saved are dropped.`} confirmLabel="Sign out"
           onCancel={() => setAskOut(false)} onConfirm={() => { unit.signOut(); setAskOut(false); }} />}
+        {maintAsk && <Confirm title="Leave maintenance mode" confirmLabel="Resume" body="Resume automatic watering? Shelves water by their own rules again on every shelf that is on."
+          onCancel={() => setMaintAsk(false)} onConfirm={async () => { if (await actions.setMaintenance(false)) say('Maintenance mode is off. The controller confirmed it.'); setMaintAsk(false); }} />}
         {estopAsk && <Confirm title={needsReset ? 'Reset safety' : 'Emergency stop'} body={estopBody}
           confirmLabel={needsReset ? 'Reset' : 'Stop everything'} danger={!needsReset}
           onCancel={() => setEstopAsk(false)} onConfirm={doEstop} />}

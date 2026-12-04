@@ -512,3 +512,7 @@ h3.sec-h a { font: 400 15px "Newsreader", serif; color: var(--dim); }
   body:has(.bt-print), body:has(.bt-print) .v2 { background: #fff; }
 }
 .f.stack .ctl { justify-content: flex-start; }
+/* Small inline links keep a 44 px hit area without changing the layout. */
+.ev .more, h3.sec-h a, .rail h1 a, .hs-row .linkish { position: relative; }
+.ev .more::before, h3.sec-h a::before, .rail h1 a::before { content: ""; position: absolute; inset: -12px -4px; }
+.dots button { width: 44px; }
