@@ -39,7 +39,8 @@ export function todayWords({ state, lights, fansOn, window }) {
   else if (!auto.enabled) p = 'Automatic watering is off, so a shelf only waters when someone presses Water now.';
   else if (w && validHHMM(w.start) && validHHMM(w.end)) {
     const open = inSpan(nowH(), hhmmToH(w.start), hhmmToH(w.end));
-    p = open ? `The watering window is open until ${hm12(w.end)}.` : `Soaks can start when the watering window opens at ${hm12(w.start)}.`;
+    const later = hhmmToH(w.start) > nowH();
+    p = open ? `The watering window is open until ${hm12(w.end)}.` : `Soaks can start when the watering window opens ${later ? 'at' : 'tomorrow at'} ${hm12(w.start)}.`;
   } else p = 'Shelves water whenever they dry below their mark.';
   const wet = active.filter((s) => s.probe && s.hasRule !== false && s.moisture > s.hi && s.status === 'Healthy');
   return { head, p, wet, fansOn, window };
