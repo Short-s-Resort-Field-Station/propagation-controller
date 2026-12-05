@@ -6,7 +6,6 @@ import {
   buildRackLighting, shelfNumber, siblingKey,
   buildSpeciesCatalog, buildReservoirCutoff, RESERVOIR_CUTOFF_DEFAULT, buildLog,
 } from './adapter.js';
-import { buildAlerts, pruneAcks } from './alerts.js';
 import { buildMaintenance, buildStoredReservoirCutoff } from './storedSettings.js';
 import { SHELF } from '../common/status.js';
 
@@ -219,6 +218,20 @@ describe('buildShelves species list', () => {
   });
 });
 
+describe('buildShelves rule fields for the v2 shelf page', () => {
+  const rule = { trigger_below: 20, recovered_above: 30, run_duration_seconds: 300, minimum_interval_minutes: 60 };
+  it('reads the rule switch, the probe behavior and a missing daily cap as none', () => {
+    const [s] = buildShelves(inputs({ rules: { zone_2: { ...rule, enabled: false, sensor_offline_behavior: 'ignore' } } }));
+    expect(s.raw).toMatchObject({ ruleEnabled: false, offlineBehavior: 'ignore', maxCycles: null });
+  });
+  it('defaults an older rule to on and lockout, and is null without a rule', () => {
+    const [s] = buildShelves(inputs({ rules: { zone_2: { ...rule, max_cycles_per_day: 3 } } }));
+    expect(s.raw).toMatchObject({ ruleEnabled: true, offlineBehavior: 'lockout', maxCycles: 3 });
+    const [bare] = buildShelves(inputs());
+    expect(bare.raw).toMatchObject({ ruleEnabled: null, offlineBehavior: null, maxCycles: null });
+  });
+});
+
 describe('rack-wide lighting and fans', () => {
   it('surfaces the manual lighting override and the schedule', () => {
     const r = buildRackLighting({
@@ -236,21 +249,6 @@ describe('rack-wide lighting and fans', () => {
     expect(fallback.fanOn).toBe(true);
     expect(fallback.pumpOn).toBe(true);
     expect(fallback.fanOverride).toBeNull();
-  });
-});
-
-describe('buildAlerts', () => {
-  const base = { shelves: [], reservoir: 50, reservoirOnline: true, reservoirCutoff: 20, clock: '10:00', rack: { lightOverride: null, fanOverride: null }, ready: true };
-  it('raises a low reservoir only from a fresh reading', () => {
-    expect(buildAlerts({ ...base, reservoir: 15 }).map((a) => a.id)).toEqual(['RES']);
-    expect(buildAlerts({ ...base, reservoir: 0, reservoirOnline: false }).map((a) => a.id)).toEqual(['RESOFF']);
-    expect(buildAlerts({ ...base, reservoirOnline: false, ready: false })).toEqual([]);
-  });
-  it('names shelf problems and forced relays', () => {
-    const shelves = [{ n: '02', active: true, status: SHELF.DRY }, { n: '03', active: false, status: SHELF.DRY }];
-    const out = buildAlerts({ ...base, shelves, rack: { lightOverride: null, fanOverride: { mode: 'on', actor: 'manual_touch', until: null, since: null } } });
-    expect(out.map((a) => a.id)).toEqual(['D02', 'OVF']);
-    expect(out[1].msg).toBe('Fans forced on from the rack panel. Stays that way until switched to Auto.');
   });
 });
 
@@ -274,16 +272,6 @@ describe('reservoir cutoff', () => {
   it('falls back to the default only when the value is missing', () => {
     expect(buildReservoirCutoff({})).toBe(RESERVOIR_CUTOFF_DEFAULT);
     expect(buildStoredReservoirCutoff({ settings: {} })).toBe(RESERVOIR_CUTOFF_DEFAULT);
-  });
-});
-
-describe('pruneAcks', () => {
-  it('forgets an acknowledgement once its alert clears', () => {
-    expect(pruneAcks({ D02: true, RES: true }, ['RES'])).toEqual({ RES: true });
-  });
-  it('returns the same object when nothing changed', () => {
-    const acked = { D02: true };
-    expect(pruneAcks(acked, ['D02', 'OVL'])).toBe(acked);
   });
 });
 

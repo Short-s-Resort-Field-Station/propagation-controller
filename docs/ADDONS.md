@@ -106,6 +106,12 @@ rule as the Rack Console.
 
 ## 5. The dashboard tab
 
+The v2 web control center (`web/src/v2`) does not mount add-on tabs. Its Cameras page and the
+Cameras section of Rack settings call the vision add-on's routes through the proxy themselves
+(`web/src/live/vision.js`), and only after `GET /addons` lists the add-on as `up`. When the add-on is
+not listed they say "Shelf cameras add-on isn't installed"; when it is listed but down, that it is not
+answering. The tab module below stays part of the contract for other hosts.
+
 The add-on serves an ES module at `tab`. The module bundles its own React and its own CSS, and it
 loads the CSS itself. It exports:
 

@@ -53,6 +53,10 @@ function reloadOnNewBuild(seenRef, health) {
  * @property {string[]} lockouts      active safety lockout keys
  * @property {string[]} latched       lockouts that need a person to reset them
  * @property {Object[]} log           recent events (adapter.buildLog)
+ * @property {Object[]} events        the same events as the API sent them, for
+ *   screens that word them themselves (the v2 control center)
+ * @property {Object[]} lockoutInfo   each active lockout with its facts
+ *   ({key, reason, auto, since})
  * @property {string} clock           'HH:MM'
  * @property {string} lastSync        'HH:MM' of the last good refresh, or '—'
  * @property {boolean} estop
@@ -64,6 +68,8 @@ function reloadOnNewBuild(seenRef, health) {
  * The actions, all attributed to the surface. Shelf actions take a zone key.
  * Each resolves true, or false after toasting the backend's message;
  * loadRack and applyRack reject instead (the Controls tab shows the error).
+ * assign resolves 'partial' (still truthy) when the shelf saved but its
+ * moisture rule did not, so a screen does not say "Saved".
  *
  * @typedef {Object} UnitActions
  * @property {(zoneKey:string) => Promise<boolean>} water
@@ -79,6 +85,7 @@ function reloadOnNewBuild(seenRef, health) {
  * @property {(zoneKey:string, fields:Object) => Promise<boolean>} assign
  * @property {() => Promise<boolean>} emergencyStop
  * @property {() => Promise<boolean>} safetyReset
+ * @property {(key:string) => Promise<boolean>} clearLockout  one latched lockout (Steward)
  * @property {() => Promise<boolean>} shutdown
  * @property {() => Promise<Object>} loadRack
  * @property {(changes:Object) => Promise<void>} applyRack
@@ -104,6 +111,8 @@ const INITIAL_STATE = {
   lockouts: [],
   latched: [],
   log: [],
+  events: [],
+  lockoutInfo: [],
   // Read at mount (see useUnitState), not at import.
   clock: '',
   // Wall-clock time of the last successful refresh ("—" until one lands).
@@ -223,6 +232,8 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
           lockouts: buildLockouts(safety),
           latched: buildLatched(safety),
           log: buildLog(eventsResp),
+          events: (eventsResp && eventsResp.events) || [],
+          lockoutInfo: ((safety && safety.lockouts) || []).filter((l) => l && l.key),
           estop: !!(safety.emergency_stop && safety.emergency_stop.active),
           maintenance,
           automation: buildAutomation(settingsResp),
@@ -322,6 +333,9 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
       emergencyStop: () => run('E-stop', api.emergencyStop(surface)),
       shutdown: () => run('Shut down', api.shutdown(surface)),
       safetyReset: () => run('Reset safety', api.safetyReset(surface)),
+      // Clear one latched lockout without resetting the rest (Steward).
+      // Lockouts that track a live condition refuse with 409.
+      clearLockout: (key) => run('Clear lockout', api.clearLockout(key, surface)),
       // System-wide suspend of irrigation automation.
       setMaintenance: (active) => run('Maintenance', api.setMaintenance(active)),
       // Pause or resume a shelf's sensors and valve without touching its
@@ -330,13 +344,17 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
       // Clearing a shelf's assignment also disables it (sensors and valve).
       unassign: (zoneKey) => run('Clear bay', api.updateZone(zoneKey, { species_list: [], enabled: false })),
       // Assign or edit a shelf: the zone settings, then its moisture rule.
-      // `fields` are the assign modal's fields (common/shelfSettings.js).
+      // `fields` are the assign modal's fields (common/shelfSettings.js),
+      // plus three the v2 shelf page sends: `enabled` (a paused shelf stays
+      // paused when only its settings change), `ruleEnabled` (the shelf's
+      // own automatic-watering switch), `offlineBehavior`, and `noDailyCap`
+      // (store no daily cap rather than keep the stored one).
       assign: async (zoneKey, fields) => {
         const d = (k) => (fields[k] != null ? fields[k] : ASSIGN_DEFAULTS[k]);
         try {
           await api.updateZone(zoneKey, {
             species_list: fields.speciesList,
-            enabled: true,
+            enabled: fields.enabled != null ? !!fields.enabled : true,
             drain_seconds: d('drainMin') * 60,
             purge_delay_seconds: d('purgeAfterMin') * 60,
             purge_seconds: d('purgeSec'),
@@ -360,28 +378,32 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
         // {configured:false}. A failed read skips the write, so a rule that
         // could not be read is never saved over with defaults; the
         // assignment stands either way.
+        let ruleSaved = true;
         try {
           const existing = await api.moistureControl(zoneKey);
           const rule = existing && existing.trigger_below != null ? existing : null;
           await api.updateMoistureControl(zoneKey, {
-            enabled: rule ? rule.enabled : true,
+            enabled: fields.ruleEnabled != null ? !!fields.ruleEnabled : (rule ? rule.enabled : true),
             sensor_key: (rule && rule.sensor_key) || sensorKeyFor(zoneKey),
             trigger_below: fields.lo,
             recovered_above: fields.hi,
             run_duration_seconds: (fields.durMin || ASSIGN_DEFAULTS.durMin) * 60,
             // A field left out keeps the stored rule's value.
             minimum_interval_minutes: fields.minIntervalMin ?? ((rule && rule.minimum_interval_minutes) || ASSIGN_DEFAULTS.minIntervalMin),
-            max_cycles_per_day: fields.maxCycles ?? ((rule && rule.max_cycles_per_day) || ASSIGN_DEFAULTS.maxCycles),
-            sensor_offline_behavior: (rule && rule.sensor_offline_behavior) || 'lockout',
+            // noDailyCap (v2 shelf page) stores no cap at all.
+            max_cycles_per_day: fields.noDailyCap ? null
+              : (fields.maxCycles ?? ((rule && rule.max_cycles_per_day) || ASSIGN_DEFAULTS.maxCycles)),
+            sensor_offline_behavior: fields.offlineBehavior || (rule && rule.sensor_offline_behavior) || 'lockout',
           });
         } catch (e) {
+          ruleSaved = false;
           toast(`Moisture rule: ${e.message}`);
         }
         // Rules are cached; this flag survives a refresh that is already
         // in flight, so the next one reloads them.
         rulesDirtyRef.current = true;
         await refresh();
-        return true;
+        return ruleSaved ? true : 'partial';
       },
       // Rack-wide settings for the Controls tab. These reject.
       loadRack: loadRackSettings,

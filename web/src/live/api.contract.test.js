@@ -94,7 +94,7 @@ const PERMISSION_ROLE = { canConfigure: 'admin', canOperate: 'operator' };
 const UI_GATE = {
   canConfigure: ['updateZone', 'updateMoistureControl', 'updateSettings', 'setMaintenance', 'updateLightingSchedule', 'updateFansSchedule',
     'createProfile', 'updateProfile',
-    'createUser', 'updateUser', 'removeUser'],
+    'createUser', 'updateUser', 'removeUser', 'removeBatch', 'clearLockout'],
   canOperate: ['runZone', 'drainZone', 'purgeZone', 'stopZone', 'lightingSet', 'fansSet', 'emergencyStop', 'safetyReset',
     'createBatch', 'updateBatch', 'logBatch'],
 };

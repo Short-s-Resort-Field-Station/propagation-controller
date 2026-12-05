@@ -33,7 +33,7 @@ function withTimeout(opts) {
 
 // The one request path. Resolves to the parsed body, or null for a 204 (a
 // DELETE with nothing to say); rejects with an Error carrying `status`.
-async function req(path, opts) {
+export async function req(path, opts) {
   let res;
   try {
     res = await fetch(BASE + path, withTimeout(opts));
@@ -60,10 +60,10 @@ const send = (method, path, body) => req(path, {
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body || {}),
 });
-const post = (path, body) => send('POST', path, body);
-const put = (path, body) => send('PUT', path, body);
+export const post = (path, body) => send('POST', path, body);
+export const put = (path, body) => send('PUT', path, body);
 const patch = (path, body) => send('PATCH', path, body);
-const del = (path, body) => (body === undefined ? req(path, { method: 'DELETE' }) : send('DELETE', path, body));
+export const del = (path, body) => (body === undefined ? req(path, { method: 'DELETE' }) : send('DELETE', path, body));
 
 // Every caller-supplied path segment is encoded.
 const seg = encodeURIComponent;
@@ -85,6 +85,8 @@ export const api = {
   createBatch: (body) => post('/batches', body),
   updateBatch: (id, body) => patch(`/batches/${seg(id)}`, body),
   logBatch: (id, body) => post(`/batches/${seg(id)}/log`, body),
+  // Removing a batch for good is a Steward's call; the daemon answers 204.
+  removeBatch: (id) => del(`/batches/${seg(id)}`),
   // The control box itself: network, signal, build, uptime. Signed-in only.
   box: () => req('/system/box'),
   // Add-ons (docs/ADDONS.md): each with its title, its tab module's path
@@ -150,6 +152,9 @@ export const api = {
   // Hidden touch-screen power-down: stops cycles, relays off, then the OS halts.
   shutdown: (actor) => post('/system/shutdown', { actor, reason: 'shutdown from the screen' }),
   safetyReset: (actor) => post('/safety/reset', { actor }),
+  // Clear one latched lockout (Steward). Lockouts that track a live
+  // condition, like a low reservoir, refuse with 409 and clear themselves.
+  clearLockout: (key, actor) => post(`/safety/lockouts/${seg(key)}/clear`, { actor }),
 };
 
 // Downloads the browser fetches by itself (a link, not a call): the two sheets
