@@ -171,21 +171,20 @@ export function Lock({ why, children }) {
   return <div className="lock" role="note"><span>{why}</span>{children}</div>;
 }
 
-export function Sec({ id, title, tag, children, intro }) {
+export function Sec({ id, title, children }) {
   return (
     <section className="sec" id={id} aria-labelledby={id + '-h'}>
-      <header><h3 id={id + '-h'}>{title}</h3>{tag && <span className="tag">{tag}</span>}</header>
-      {intro && <p className="intro">{intro}</p>}
+      <header><h3 id={id + '-h'}>{title}</h3></header>
       {children}
     </section>
   );
 }
 
-export function F({ label, hint, isNew, children, stack, first, htmlFor }) {
+export function F({ label, hint, children, stack, first, htmlFor }) {
   return (
     <div className={'f' + (stack ? ' stack' : '') + (first ? ' first' : '')}>
       <div className="l">
-        <b>{htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}{isNew && <span className="new">new</span>}</b>
+        <b>{htmlFor ? <label htmlFor={htmlFor}>{label}</label> : label}</b>
         {hint && <span>{hint}</span>}
       </div>
       {children != null && <div className="ctl">{children}</div>}
@@ -193,7 +192,6 @@ export function F({ label, hint, isNew, children, stack, first, htmlFor }) {
   );
 }
 
-export const New = () => <span className="new">new</span>;
 
 // ---- formatting -------------------------------------------------------------------
 const pad = (n) => String(n).padStart(2, '0');

@@ -30,7 +30,10 @@ describe('shelf form', () => {
   const s = { n: '01', assigned: true, hasRule: true, lo: 12, hi: 21, raw: { speciesList: [{ name: 'Bald Cypress', latin: 'Taxodium distichum' }],
     durMin: 5, drainMin: 5, minIntervalMin: 0, maxCycles: null, purgeAfterMin: 60, purgeSec: 60, ruleEnabled: false, offlineBehavior: 'ignore', ecLo: 0, ecHi: 600, tempLo: null, tempHi: null } };
   it('loads the rule fields, with no daily cap as 0', () => {
-    expect(toForm(s)).toMatchObject({ coolMin: 0, maxCycles: 0, ruleEnabled: false, offlineBehavior: 'ignore', tempLo: 0, ecHi: 600 });
+    expect(toForm(s)).toMatchObject({ coolMin: 0, maxCycles: 0, tempLo: 0, ecHi: 600 });
+    // No probe-offline choice and no per-shelf automation switch on the form.
+    expect(toForm(s)).not.toHaveProperty('offlineBehavior');
+    expect(toForm(s)).not.toHaveProperty('ruleEnabled');
   });
   it('flags a reversed band but allows a skipped side', () => {
     expect(validate({ ...toForm(s), lo: 30, hi: 20 }).band).toBeTruthy();

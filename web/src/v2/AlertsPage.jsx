@@ -12,7 +12,7 @@ export function AlertsPage() {
   return (
     <>
       <h2 className="page">Alerts</h2>
-      <p className="sub">{open.length ? 'Things that need a look.' : 'Nothing needs a look right now.'}</p>
+      <p className="sub">{open.length ? `${open.length} active` : 'No active alerts · all clear'}</p>
 
       <section className="panel" aria-labelledby="al-h" style={{ marginTop: 18 }}>
         <header><h3 id="al-h">The rack</h3>

@@ -65,9 +65,9 @@ function Charts({ n }) {
       {cur && (
         <>
           <p className="note">{shelfLabel(cur.n)} · {shelf.species || ''}{shelf.speciesMore && shelf.speciesMore.length ? ` + ${shelf.speciesMore.length} more` : ''}</p>
-          <MetricChart title="Soil moisture" unit="%" color="var(--water)" block={cur.moist} range={data.range} runs={cur.runs} fmtY={(v) => v} now={shelf.probe ? shelf.moisture : null} />
-          <MetricChart title="Root temperature" unit="°F" color="var(--sun)" block={cur.temp} range={data.range} runs={cur.runs} fmtY={(v) => v} now={shelf.probe && shelf.temp > 0 ? shelf.temp : null} />
-          <MetricChart title="Salts in the soil (EC)" unit=" µS/cm" color="var(--ok)" block={cur.ec} range={data.range} runs={cur.runs} fmtY={(v) => Math.round(v)} now={shelf.probe && shelf.ec != null ? shelf.ec : null} />
+          <MetricChart title="Soil Moisture" unit="%" color="var(--water)" block={cur.moist} range={data.range} runs={cur.runs} fmtY={(v) => v} now={shelf.probe ? shelf.moisture : null} />
+          <MetricChart title="Root Zone Temperature" unit="°F" color="var(--sun)" block={cur.temp} range={data.range} runs={cur.runs} fmtY={(v) => v} now={shelf.probe && shelf.temp > 0 ? shelf.temp : null} />
+          <MetricChart title="Substrate EC" unit=" µS/cm" color="var(--ok)" block={cur.ec} range={data.range} runs={cur.runs} fmtY={(v) => Math.round(v)} now={shelf.probe && shelf.ec != null ? shelf.ec : null} />
         </>
       )}
       {data && (
@@ -80,14 +80,14 @@ function Charts({ n }) {
         <div style={{ marginTop: 22, overflowX: 'auto' }}>
           <div className="chart-h"><b>Time in range</b></div>
           <table className="adh">
-            <thead><tr><th>Shelf</th><th>Salts (EC)</th><th>Root temperature</th></tr></thead>
+            <thead><tr><th>Shelf</th><th>Substrate EC</th><th>Root zone temp</th></tr></thead>
             <tbody>{adh.map((a) => (
               <tr key={a.n}><td>{shelfLabel(a.n)}</td>
                 <td>{a.ec ? <><b>{a.ec.pct}%</b> in {a.ecBand[0]}–{a.ecBand[1]} µS/cm <span className="dim">· {a.ec.n} readings</span></> : <span className="dim">{a.ecBand ? 'waiting for data' : 'no range set'}</span>}</td>
                 <td>{a.temp ? <><b>{a.temp.pct}%</b> in {a.tempBand[0]}–{a.tempBand[1]}°F <span className="dim">· {a.temp.n} readings</span></> : <span className="dim">{a.tempBand ? 'waiting for data' : 'no range set'}</span>}</td></tr>
             ))}</tbody>
           </table>
-          <p className="note">The share of readings inside each shelf's comfort range over this window. For watching only; the rack does not heat or feed.</p>
+          <p className="note">Time in target: the share of readings inside each shelf’s band over this window.</p>
         </div>
       )}
     </section>
@@ -144,7 +144,6 @@ export function HistoryPage({ n }) {
   return (
     <>
       <h2 className="page">History</h2>
-      <p className="sub">Each shelf over time, and everything the rack logged.</p>
       <div style={{ marginTop: 18 }}><Charts n={n} /></div>
       <EventHistory />
     </>

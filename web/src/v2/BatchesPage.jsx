@@ -159,7 +159,6 @@ export function BatchesPage() {
   return (
     <div className="bt-print-host">
       <h2 className="page">Batches</h2>
-      <p className="sub">What is on the rack, where it came from, and what has happened to it.</p>
       {!u.role && <Lock why="Read-only. Sign in to export or print; sign in as a Grower to keep the records." />}
       {u.role && !grow.ok && <Lock why={grow.why} />}
       <div className="toolbar">
@@ -191,7 +190,7 @@ export function BatchesPage() {
           <header><h3 id="bt-log-h">{open.batch_code} · log</h3>
             <span className="btn-row" style={{ marginTop: 0 }}>
               <button type="button" className="btn small" disabled={!grow.ok} onClick={() => { setFormErr(''); setForm(open); }}>Edit batch</button>
-              <button type="button" className="btn small danger" disabled={!steward.ok} title={steward.ok ? '' : steward.why} onClick={() => remove(open)}>Delete batch<span className="new">new</span></button>
+              <button type="button" className="btn small danger" disabled={!steward.ok} title={steward.ok ? '' : steward.why} onClick={() => remove(open)}>Delete batch</button>
             </span></header>
           {!steward.ok && u.role && <p className="why">Deleting a batch: {steward.why}</p>}
           <div className="bt-facts">

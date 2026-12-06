@@ -4,11 +4,6 @@
 // does not show (the 2026-11-15 review rule carried over from controls.jsx).
 import React from 'react';
 
-export const DAYS = [['mon', 'M', 'Monday'], ['tue', 'T', 'Tuesday'], ['wed', 'W', 'Wednesday'], ['thu', 'T', 'Thursday'], ['fri', 'F', 'Friday'], ['sat', 'S', 'Saturday'], ['sun', 'S', 'Sunday']];
-export const TIMEZONES = [
-  ['America/Chicago', 'Central (Chicago)'], ['America/Denver', 'Mountain (Denver)'], ['America/Phoenix', 'Arizona (Phoenix)'],
-  ['America/Los_Angeles', 'Pacific (Los Angeles)'], ['America/New_York', 'Eastern (New York)'], ['UTC', 'UTC'],
-];
 export const validHHMM = (v) => /^\d\d:\d\d$/.test(v || '');
 
 export function useRackConfig(svc) {

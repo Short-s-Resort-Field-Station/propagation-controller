@@ -1,10 +1,12 @@
-// One shelf's settings (docs/design-handoff/v2/e-shelf.html): plants and
-// profile, watering, comfort ranges, the shelf itself, and its history.
+// One shelf's settings: specimen and profile, watering, monitoring targets,
+// the shelf itself, and a link to its charts. Every per-shelf setting lives
+// here and nowhere else.
 // Saving writes the zone (PATCH) and its moisture rule (PUT) through
 // useUnitState.assign, as the old Edit Shelf modal did.
 import React from 'react';
-import { useUnit, gate, Switch, Num, Seg, Sec, F, Lock, useConfirm, shelfLabel, clockOf } from './ui.jsx';
-import { Tank } from './RackPage.jsx';
+import { useUnit, gate, Num, Sec, F, Lock, useConfirm, shelfLabel, clockOf } from './ui.jsx';
+import { Dial } from '../design/gauges.jsx';
+import { lcdColor } from '../design/vocabulary.js';
 
 const STAGES = ['Seeds', 'Seedlings', 'Cuttings', 'Trimmings', 'Suckers', 'Saplings'];
 export const MAX_SPECIES = 12;
@@ -33,8 +35,6 @@ export function toForm(s, catalog) {
     maxCycles: raw.ruleEnabled == null ? 4 : (raw.maxCycles == null ? 0 : raw.maxCycles),
     purgeAfterMin: raw.purgeAfterMin != null ? raw.purgeAfterMin : 60,
     purgeSec: raw.purgeSec != null ? raw.purgeSec : 60,
-    offlineBehavior: raw.offlineBehavior || 'lockout',
-    ruleEnabled: raw.ruleEnabled == null ? true : raw.ruleEnabled,
     tempLo: raw.tempLo != null ? raw.tempLo : (assigned ? 0 : c.tempLo || 68),
     tempHi: raw.tempHi != null ? raw.tempHi : (assigned ? 0 : c.tempHi || 78),
     ecLo: raw.ecLo != null ? raw.ecLo : (assigned ? 0 : c.ecLo || 500),
@@ -83,7 +83,7 @@ function Sparkline({ sensorKey, lo, hi, hasRule }) {
         {hasRule !== false && <rect x="0" y={Y(hi)} width="230" height={Math.max(1, Y(lo) - Y(hi))} />}
         <path d={d} />
       </svg>
-      <div className="mono" style={{ color: 'var(--faint)', marginTop: 4 }}>Soil · last 7 days</div>
+      <div className="mono" style={{ color: 'var(--faint)', marginTop: 4 }}>Moisture · last 7 days</div>
     </>
   );
 }
@@ -120,7 +120,6 @@ function AddPlant({ onAdd, onCancel, taken, catalog }) {
   );
 }
 
-const SECTIONS = [['plants', 'Plants and profile', 'Steward'], ['water', 'Watering', 'Steward'], ['targets', 'Comfort ranges', 'Steward'], ['shelf', 'This shelf', 'Steward'], ['hist', 'History and charts', '']];
 
 export function ShelfPage({ n, section }) {
   const u = useUnit();
@@ -222,61 +221,56 @@ export function ShelfPage({ n, section }) {
       // 0 on the form is no daily cap.
       minIntervalMin: v.coolMin, maxCycles: v.maxCycles || null, noDailyCap: !v.maxCycles,
       speciesId, profileId: applied ? applied.id : 0, profileName: applied ? applied.name : '', stage: v.stage,
-      enabled: vacant ? true : s.active, ruleEnabled: v.ruleEnabled, offlineBehavior: v.offlineBehavior,
+      // A shelf whose probe goes quiet always locks out, and its rule is
+      // always on: Pause shelf is how one shelf stops watering.
+      enabled: vacant ? true : s.active, ruleEnabled: true, offlineBehavior: 'lockout',
     });
     setSaving(false);
-    if (ok === true) { setMsg({ ok: true, text: vacant ? `${shelfLabel(s.n)} is planted and on. The controller saved it.` : 'Saved. The controller confirmed every change.' }); }
+    if (ok === true) { setMsg({ ok: true, text: vacant ? `${shelfLabel(s.n)} assigned and active.` : 'Saved ✓' }); }
     else if (ok === 'partial') setMsg({ ok: false, text: 'The plants and ranges saved, but the watering rule did not. See the message below and try again.' });
     else setMsg({ ok: false, text: 'Nothing was saved. See the message below.' });
   };
 
   const toggleEnabled = () => ask(s.active
-    ? { title: `Pause ${shelfLabel(s.n)}`, confirmLabel: 'Pause shelf', body: `Pause ${shelfLabel(s.n)}? Its probe readings are ignored and no soak will start until you turn it back on.`,
-      onConfirm: async () => { if (await actions.setShelfEnabled(s.zoneKey, false)) u.say(`${shelfLabel(s.n)} is paused. The controller confirmed it.`); } }
-    : { title: `Turn ${shelfLabel(s.n)} back on`, confirmLabel: 'Turn back on', body: `Turn ${shelfLabel(s.n)} back on? Its probe is read again and it waters by its own rule.`,
-      onConfirm: async () => { if (await actions.setShelfEnabled(s.zoneKey, true)) u.say(`${shelfLabel(s.n)} is back on. The controller confirmed it.`); } });
+    ? { title: `Disable ${shelfLabel(s.n)}`, confirmLabel: 'Disable shelf', body: `Pause ${shelfLabel(s.n)}? Its probe readings are ignored and no soak will fire for it until it is enabled again.`,
+      onConfirm: async () => { if (await actions.setShelfEnabled(s.zoneKey, false)) u.say(`${shelfLabel(s.n)} disabled.`); } }
+    : { title: `Enable ${shelfLabel(s.n)}`, confirmLabel: 'Enable shelf', body: `Turn ${shelfLabel(s.n)} back on? Its probe is read again and it waters by its own rule.`,
+      onConfirm: async () => { if (await actions.setShelfEnabled(s.zoneKey, true)) u.say(`${shelfLabel(s.n)} enabled.`); } });
   const clearBay = () => ask({
     title: `Clear ${shelfLabel(s.n)}`, danger: true, confirmLabel: 'Clear bay',
-    body: `Clear ${shelfLabel(s.n)}? The plants and their settings are removed from this bay and it is switched off. Batches keep their own history.`,
-    onConfirm: async () => { if (await actions.unassign(s.zoneKey)) u.say(`${shelfLabel(s.n)} is cleared. The controller confirmed it.`); },
+    body: `Remove the specimen and its settings from ${shelfLabel(s.n)}? The shelf becomes vacant and nothing waters it until a new assignment is made. Batches keep their own history.`,
+    onConfirm: async () => { if (await actions.unassign(s.zoneKey)) u.say(`${shelfLabel(s.n)} cleared.`); },
   });
 
-  const title = vacant ? `${shelfLabel(s.n)} · empty bay` : `${shelfLabel(s.n)} · ${v.speciesList.slice(0, 2).map((x) => x.name).join(' + ') || s.species}`;
-  const subBits = s.active ? [s.probe ? `Soil ${s.moisture}%` + (s.hasRule === false ? '' : ` (target ${s.lo}–${s.hi})`) : 'No soil reading', s.temp > 0 ? `roots ${s.temp}°F` : '', s.ec != null ? `EC ${s.ec}` : '',
-    s.lastWater && s.lastWater !== '—' ? `last watered ${s.lastWaterDate} ${s.lastWater}` : ''] : [vacant ? 'Nothing planted. Fill in the plants and settings, then save to turn it on.' : 'Paused. Nothing waters it.'];
-  const chip = (id, label) => <a key={id} href={`#shelf-${Number(s.n)}/${id}`} onClick={(e) => { e.preventDefault(); const el = document.getElementById(id); if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>{label}</a>;
-  const sections = SECTIONS.filter(([id]) => !(vacant && id === 'shelf'));
+  const title = vacant ? `${shelfLabel(s.n)} · vacant` : `${shelfLabel(s.n)} · ${v.speciesList.slice(0, 2).map((x) => x.name).join(' + ') || s.species}`;
   const mband = (x) => Math.max(0, Math.min(100, x));
 
   return (
     <>
       <a className="back" href="#rack">← Rack</a>
       <h2 className="page">{title}</h2>
-      <p className="sub">{subBits.filter(Boolean).join(' · ')}</p>
+      <p className="sub"><span className="statuspill" style={{ '--dot': lcdColor(s.status) }}>{s.status}</span></p>
       <nav className="shelfpick" aria-label="Shelves">
         {shelves.map((x) => <a key={x.n} href={`#shelf-${Number(x.n)}`} aria-current={x.n === s.n ? 'page' : undefined}>{shelfLabel(x.n)}{x.assigned ? '' : ' · empty'}</a>)}
       </nav>
-      <nav className="tocchips" aria-label="On this page">{sections.map(([id, label]) => chip(id, label.split(' ')[0] === 'History' ? 'History' : label.replace(' and profile', '')))}</nav>
       <div className="layout">
         <aside>
           {s.active && (
             <div className="side">
-              <div className="row"><Tank s={s} small />
-                <div className="vals"><div>Soil <b>{s.probe ? s.moisture + '%' : '–'}</b></div><div>{s.hasRule === false ? 'No target' : `Target ${s.lo}–${s.hi}`}</div>
-                  <div>Roots <b>{s.temp > 0 ? s.temp + '°F' : '–'}</b></div><div>EC <b>{s.ec != null ? s.ec : '–'}</b></div></div></div>
+              <div className="row"><Dial value={s.moisture} lo={s.lo} hi={s.hi} active={!!s.probe} hasBand={s.hasRule !== false} size={104} />
+                <div className="vals"><div>Moisture <b>{s.probe ? s.moisture + '%' : '—'}</b></div><div>{s.hasRule === false ? 'target · not set' : `target ${s.lo}–${s.hi}`}</div>
+                  <div>Root zone <b>{s.temp > 0 ? s.temp + '°F' : '—'}</b></div><div>EC <b>{s.ec != null ? s.ec + ' µS/cm' : '—'}</b></div></div></div>
               <Sparkline sensorKey={s.sensorKey} lo={s.lo} hi={s.hi} hasRule={s.hasRule} />
+              {s.lastWater && s.lastWater !== '—' && <div className="mono" style={{ color: 'var(--faint)', marginTop: 8 }}>Last water {s.lastWaterDate} {s.lastWater}</div>}
             </div>
           )}
-          <nav className="toc" aria-label="On this page">
-            {sections.map(([id, label, r]) => <a key={id} href={`#shelf-${Number(s.n)}/${id}`} onClick={(e) => { e.preventDefault(); document.getElementById(id).scrollIntoView({ behavior: 'smooth', block: 'start' }); }}>{label}{r && <span className="role">{r}</span>}</a>)}
-          </nav>
         </aside>
 
         <div>
-          <Lock why={steward.why} >{!u.role && u.online ? <button type="button" className="btn small" onClick={u.openSignIn}>Sign in</button> : null}</Lock>
+          {!u.role ? <Lock why="Read-only. Sign in as a Steward to edit this shelf.">{u.online ? <button type="button" className="btn small" onClick={u.openSignIn}>Sign in</button> : null}</Lock> : <Lock why={steward.why} />}
 
-          <Sec id="plants" title="Plants and profile" tag="Steward" intro="What is growing here. Picking a profile fills every setting below; you can still change any of them.">
-            <F label="Plants on this shelf" hint={`Up to ${MAX_SPECIES}. The first two show on the rack. The first one sets the profile list.`} />
+          <Sec id="plants" title="Specimen & profile">
+            <F label="Species on this shelf" hint={`Up to ${MAX_SPECIES}. All share the shelf’s watering and bands; the first sets the profile list.`} />
             <div className="chips" style={{ marginBottom: 6 }}>
               {v.speciesList.map((x, i) => (
                 <span key={x.name} className={'chip' + (i < 2 ? ' first' : '')}>
@@ -284,12 +278,12 @@ export function ShelfPage({ n, section }) {
                   <button type="button" className="x" disabled={!can} aria-label={`Remove ${x.name}`} onClick={() => set('speciesList')(v.speciesList.filter((y) => y.name !== x.name))}>×</button>
                 </span>
               ))}
-              {!adding && v.speciesList.length < MAX_SPECIES && <button type="button" className="add" disabled={!can} onClick={() => setAdding(true)}>+ Add a plant</button>}
+              {!adding && v.speciesList.length < MAX_SPECIES && <button type="button" className="add" disabled={!can} onClick={() => setAdding(true)}>+ Add a species</button>}
             </div>
             {errs.speciesList && <p className="err">{errs.speciesList}</p>}
             {adding && <AddPlant catalog={catalog} taken={v.speciesList.map((x) => x.name.toLowerCase())} onCancel={() => setAdding(false)}
               onAdd={(x) => { set('speciesList')(v.speciesList.concat([x])); setAdding(false); }} />}
-            <F label="Stage" hint="Seeds, cuttings and so on. Custom lets you type one.">
+            <F label="Propagation stage">
               <select className="sel" disabled={!can} aria-label="Stage" value={STAGES.includes(v.stage) || !v.stage ? v.stage : '__custom'}
                 onChange={(e) => set('stage')(e.target.value === '__custom' ? (STAGES.includes(v.stage) || !v.stage ? 'Custom' : v.stage) : e.target.value)}>
                 <option value="">None</option>
@@ -298,7 +292,7 @@ export function ShelfPage({ n, section }) {
               </select>
               {v.stage && !STAGES.includes(v.stage) && <input className="txt" style={{ maxWidth: 220 }} disabled={!can} aria-label="Custom stage" value={v.stage === 'Custom' ? '' : v.stage} placeholder="Air layers" onChange={(e) => set('stage')(e.target.value || 'Custom')} />}
             </F>
-            <F label="Profile" hint={speciesId ? (profiles.length ? `Saved settings for ${first.name}.` : `No saved profiles for ${first.name} yet.`) : 'Profiles need a first plant from the species list.'}>
+            <F label="Profile" hint={speciesId ? (profiles.length ? 'Applying a profile fills the settings below.' : 'No saved profiles yet. Dial in settings and save one.') : 'Profiles need a first species from the catalog.'}>
               <select className="sel" aria-label="Profile" disabled={!can || !speciesId} value={v.profileId || 0} onChange={(e) => applyProfile(Number(e.target.value))}>
                 <option value={0}>Custom (the settings below)</option>
                 {profiles.map((p) => <option key={p.id} value={p.id}>{p.stage && !p.name.includes(p.stage) ? p.stage + ' · ' + p.name : p.name}</option>)}
@@ -308,7 +302,7 @@ export function ShelfPage({ n, section }) {
               <div className="btn-row">
                 <button type="button" className="btn" disabled={!can || !speciesId || !okToSave} onClick={() => { setProfMsg(''); setProfName(`${first.name}${v.stage ? ' · ' + v.stage : ''}`); }}>Save as new profile</button>
                 <button type="button" className="btn" disabled={!can || !applied || !okToSave} onClick={updateProfile}>{applied ? `Update “${applied.name}”` : 'Update this profile'}</button>
-                <button type="button" className="btn danger" disabled={!can || !applied} onClick={deleteProfile}>Delete profile<span className="new">new</span></button>
+                <button type="button" className="btn danger" disabled={!can || !applied} onClick={deleteProfile}>Delete profile</button>
               </div>
             ) : (
               <div className="btn-row">
@@ -320,8 +314,8 @@ export function ShelfPage({ n, section }) {
             {profMsg && <p className="note" role="status">{profMsg}</p>}
           </Sec>
 
-          <Sec id="water" title="Watering" tag="Steward" intro="The shelf is soaked when the soil drops below the low mark, and the pump rests once it is back above the high mark.">
-            <F stack label="Soil moisture target" hint={`Water below ${v.lo}% · rest above ${v.hi}%`}>
+          <Sec id="water" title="Watering">
+            <F stack label="Moisture band · %VWC" hint="The pump triggers below the low mark and rests above the high mark.">
               <div style={{ width: '100%' }}>
                 <div className="mband" aria-hidden="true">
                   <span className="track"></span>
@@ -341,53 +335,46 @@ export function ShelfPage({ n, section }) {
             </F>
             <F label="Soak length" hint="How long the pump runs each time."><Num label="Soak length, minutes" value={v.durMin} onChange={set('durMin')} min={1} max={30} unit="min" disabled={!can} /></F>
             <F label="Drain back" hint="Valve open, pump off, after the soak."><Num label="Drain back, minutes" value={v.drainMin} onChange={set('drainMin')} min={0} max={60} unit="min" disabled={!can} /></F>
-            <F label="Rest between soaks" isNew hint="The shortest gap before this shelf can water again. 0 means no wait."><Num label="Rest between soaks, minutes" value={v.coolMin} onChange={set('coolMin')} min={0} max={1440} step={15} unit="min" disabled={!can} /></F>
-            <F label="Most soaks in a day" isNew hint="A ceiling, so a bad probe cannot flood the tray. 0 means no limit."><Num label="Most soaks in a day" value={v.maxCycles} onChange={set('maxCycles')} min={0} max={48} unit="a day" disabled={!can} /></F>
+            <F label="Rest between soaks" hint="The shortest gap before this shelf can water again. 0 means no wait."><Num label="Rest between soaks, minutes" value={v.coolMin} onChange={set('coolMin')} min={0} max={1440} step={15} unit="min" disabled={!can} /></F>
+            <F label="Most soaks in a day" hint="0 means no limit."><Num label="Most soaks in a day" value={v.maxCycles} onChange={set('maxCycles')} min={0} max={48} unit="a day" disabled={!can} /></F>
             <F label="Purge after draining" hint="Wait this long, then flush the tray once. A purge valve time of 0 turns purge off."><Num label="Purge after draining, minutes" value={v.purgeAfterMin} onChange={set('purgeAfterMin')} min={0} max={1440} step={5} unit="min" disabled={!can} /></F>
             <F label="Purge valve open" hint="How long the flush runs."><Num label="Purge valve open, seconds" value={v.purgeSec} onChange={set('purgeSec')} min={0} max={600} step={5} unit="sec" disabled={!can} /></F>
-            <F label="If the soil probe stops reporting" isNew hint="Lock the shelf out until the probe is back, or keep going on schedule.">
-              <Seg label="If the soil probe stops reporting" value={v.offlineBehavior} onChange={set('offlineBehavior')} disabled={!can} options={[['lockout', 'Lock out'], ['ignore', 'Keep going']]} />
-            </F>
-            <F label="Automatic watering for this shelf" isNew hint="Off: this shelf only waters when someone presses Water now.">
-              <Switch label="Automatic watering for this shelf" checked={v.ruleEnabled} onChange={set('ruleEnabled')} disabled={!can} />
-            </F>
           </Sec>
 
-          <Sec id="targets" title="Comfort ranges" tag="Steward" intro="For watching only: the rack does not heat or feed. Readings outside these ranges are flagged. Leave a side at 0 to skip it.">
-            <F label="Root zone temperature" hint={s.temp > 0 ? `Now ${s.temp}°F` : 'No reading now'}>
+          <Sec id="targets" title="Monitoring targets">
+            <p className="note">The unit monitors substrate EC and root zone temperature but does not control them. These bands drive the gauges and the time-in-target tracking. Leave a side at 0 to skip it.</p>
+            <F label="Root zone temperature">
               <Num label="Root temperature low end" value={v.tempLo} onChange={set('tempLo')} min={0} max={110} disabled={!can} invalid={!!errs.temp} /> to
               <Num label="Root temperature high end" value={v.tempHi} onChange={set('tempHi')} min={0} max={110} unit="°F" disabled={!can} invalid={!!errs.temp} />
             </F>
             {errs.temp && <p className="err">{errs.temp}</p>}
-            <F label="Salts in the soil (EC)" hint={s.ec != null ? `Now ${s.ec} µS/cm` : 'No reading now'}>
+            <F label="Substrate EC">
               <Num label="EC low end" value={v.ecLo} onChange={set('ecLo')} min={0} max={5000} step={50} disabled={!can} invalid={!!errs.ec} /> to
-              <Num label="EC high end" value={v.ecHi} onChange={set('ecHi')} min={0} max={5000} step={50} unit="µS" disabled={!can} invalid={!!errs.ec} />
+              <Num label="EC high end" value={v.ecHi} onChange={set('ecHi')} min={0} max={5000} step={50} unit="µS/cm" disabled={!can} invalid={!!errs.ec} />
             </F>
             {errs.ec && <p className="err">{errs.ec}</p>}
           </Sec>
 
           {!vacant && (
-            <Sec id="shelf" title="This shelf" tag="Steward">
-              <F label={s.active ? 'Pause this shelf' : 'This shelf is paused'} hint={s.active ? 'Ignores its probe and never waters it. Plants and settings stay.' : 'Its probe is ignored and nothing waters it.'}>
-                <button type="button" className="btn" disabled={!can} onClick={toggleEnabled}>{s.active ? 'Pause shelf' : 'Turn back on'}</button>
+            <Sec id="shelf" title="This shelf">
+              <F label={s.active ? 'Disable shelf' : 'Shelf disabled'} hint={s.active ? 'Readings are ignored and no soak fires. The specimen and settings stay.' : 'Readings are ignored and nothing waters it.'}>
+                <button type="button" className="btn" disabled={!can} onClick={toggleEnabled}>{s.active ? 'Disable shelf' : 'Enable shelf'}</button>
               </F>
-              <F label="Clear the bay" hint={`Removes the plants and settings from ${shelfLabel(s.n)}.`}>
+              <F label="Clear bay" hint="Removes the specimen and its settings.">
                 <button type="button" className="btn danger" disabled={!can} onClick={clearBay}>Clear bay</button>
               </F>
-              {s.purgeDue && s.purgeDue.at && <p className="note">A tray purge is due at {clockOf(s.purgeDue.at)}.</p>}
+              {s.purgeDue && s.purgeDue.at && <p className="note">Auto purge · valve re-opens {s.purgeDue.seconds} s at {clockOf(s.purgeDue.at)}</p>}
             </Sec>
           )}
 
-          <Sec id="hist" title="History and charts" intro="Soil, root temperature and EC for this shelf over 24 hours, 7 days, 30 days or the season, with each watering marked, plus how much of the time it stayed in range.">
-            <div className="btn-row" style={{ marginTop: 0 }}><a className="btn" href={`#history-${Number(s.n)}`}>Open charts for {shelfLabel(s.n)} ›</a></div>
-          </Sec>
+          <div className="btn-row"><a className="btn" href={`#history-${Number(s.n)}`}>Charts for {shelfLabel(s.n)} ›</a></div>
 
           {can && (
             <div className="savebar">
               <span className="note" role="status">{msg ? <span className={msg.ok ? 'okmsg' : 'err'}>{msg.text}</span>
-                : dirty ? `${dirtyKeys.length} ${dirtyKeys.length === 1 ? 'change' : 'changes'} not saved` : vacant ? 'Fill in the plants, then save to turn the shelf on.' : 'No changes'}</span>
+                : dirty ? `${dirtyKeys.length} ${dirtyKeys.length === 1 ? 'change' : 'changes'} not saved` : vacant ? 'Choose a specimen, then assign.' : 'No changes'}</span>
               <button type="button" className="btn" disabled={!dirty || saving} onClick={() => { setV(baseline); setMsg(null); }}>Discard</button>
-              <button type="button" className="btn primary" disabled={(!dirty && !vacant) || !okToSave || saving} onClick={save}>{saving ? 'Saving…' : vacant ? 'Plant and turn on' : 'Save changes'}</button>
+              <button type="button" className="btn primary" disabled={(!dirty && !vacant) || !okToSave || saving} onClick={save}>{saving ? 'Saving…' : vacant ? 'Assign & activate' : 'Save changes'}</button>
             </div>
           )}
         </div>

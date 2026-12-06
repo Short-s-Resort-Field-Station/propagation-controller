@@ -6,6 +6,8 @@ import React from 'react';
 import { UnitCtx, Modal, Confirm, useTheme, gate } from './ui.jsx';
 import { deriveAlerts } from './alerts.js';
 import { lockoutWords } from './events.js';
+import { RACK_STATUS } from '../design/vocabulary.js';
+import { ForestMark } from '../design/gauges.jsx';
 import { RackPage } from './RackPage.jsx';
 import { ShelfPage } from './ShelfPage.jsx';
 import { SettingsPage } from './SettingsPage.jsx';
@@ -58,8 +60,6 @@ const NAV = [
   ['settings', '#settings', 'Settings', '⚙︎'],
 ];
 
-const LAMP = { Operational: '', Watering: 'water', Draining: 'water', Maintenance: 'warn', 'Locked Out': 'bad', Fault: 'bad' };
-const STATUS_WORDS = { Operational: 'Running normally', Watering: 'Watering', Draining: 'Draining back', Maintenance: 'Maintenance', 'Locked Out': 'Locked out', Fault: 'Needs attention' };
 
 // ---- sign in / first boot -------------------------------------------------------
 function SignIn({ svc, onDone, onClose }) {
@@ -189,7 +189,7 @@ export function App({ unit }) {
       : 'Stop everything now? Pump, valves and lights are switched off and held off until a Grower or Steward resets safety.';
   const doEstop = async () => {
     const done = await (needsReset ? actions.safetyReset() : actions.emergencyStop());
-    if (done) say(needsReset ? 'Safety reset. The controller confirmed it.' : 'Emergency stop is on. The controller confirmed it.');
+    if (done) say(needsReset ? 'Safety reset.' : 'Emergency stop active.');
     setEstopAsk(false);
   };
 
@@ -204,14 +204,13 @@ export function App({ unit }) {
       <div className="v2">
         <a href="#main" className="sr" onFocus={(e) => e.currentTarget.classList.remove('sr')} onBlur={(e) => e.currentTarget.classList.add('sr')}>Skip to the page</a>
         <div className="wrap">
-          <header className="rail">
-            <span className={'lamp ' + (online ? (LAMP[state.rackStatus] || '') : 'bad')} aria-hidden="true"></span>
-            <h1><a href="#rack">Propagation Unit 01</a></h1>
-            <span className="sr" aria-live="polite">{online ? STATUS_WORDS[state.rackStatus] || state.rackStatus : 'Out of reach'}</span>
-            <nav className="navs" aria-label="Sections">
-              {nav.map(([k, href, label]) => <a key={k} href={href} aria-current={navKey === k ? 'page' : undefined}>{label}</a>)}
-            </nav>
-            <div className="right">
+          <header className="mast">
+            <div className="mh">
+              <div className="seal"><ForestMark size={96} /></div>
+              <div className="eye"><span className="dia" aria-hidden="true"></span>Short’s Field Station · Department of Forestry<span className="dia" aria-hidden="true"></span></div>
+              <h1 className="ttl"><a href="#rack">Propagation Unit · No. 01</a></h1>
+            </div>
+            <div className="chips">
               <button type="button" className="ghost theme" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>{theme === 'dark' ? '☀︎' : '☾'}</button>
               <a className={'ghost' + (alertCount ? ' hot' : '')} href="#alerts" aria-current={page === 'alerts' ? 'page' : undefined} aria-label={`Alerts, ${alertCount} open`}>
                 <span className="lbl">Alerts</span><span className="n">{alertCount}</span></a>
@@ -223,6 +222,13 @@ export function App({ unit }) {
                 : <button type="button" className="ghost" onClick={() => setShowSignIn(true)}>Sign in</button>}
             </div>
           </header>
+          <div className="rail">
+            <nav className="navs" aria-label="Sections">
+              {nav.map(([k, href, label]) => <a key={k} href={href} aria-current={navKey === k ? 'page' : undefined}>{label}</a>)}
+            </nav>
+            <span className="statuschip" role="status" style={{ '--c': online ? (RACK_STATUS[state.rackStatus] || RACK_STATUS.Operational).lcd : 'var(--oxblood-l)' }}>
+              <span className="d" aria-hidden="true"></span>{online ? state.rackStatus : 'Out of reach'}</span>
+          </div>
 
           <div className="banners" aria-live="polite">
             {!online && (
@@ -274,8 +280,8 @@ export function App({ unit }) {
         {showSignIn && <SignIn svc={svc} onClose={() => setShowSignIn(false)} onDone={(u) => { unit.onSignedIn(u); setShowSignIn(false); }} />}
         {askOut && <Confirm title="Sign out" body={`Sign out ${session ? session.name : ''}? Changes you have not saved are dropped.`} confirmLabel="Sign out"
           onCancel={() => setAskOut(false)} onConfirm={() => { unit.signOut(); setAskOut(false); }} />}
-        {maintAsk && <Confirm title="Leave maintenance mode" confirmLabel="Resume" body="Resume automatic watering? Shelves water by their own rules again on every shelf that is on."
-          onCancel={() => setMaintAsk(false)} onConfirm={async () => { if (await actions.setMaintenance(false)) say('Maintenance mode is off. The controller confirmed it.'); setMaintAsk(false); }} />}
+        {maintAsk && <Confirm title="Resume automation" confirmLabel="Resume" body="Resume irrigation automation? Moisture triggers run again on all enabled shelves."
+          onCancel={() => setMaintAsk(false)} onConfirm={async () => { if (await actions.setMaintenance(false)) say('Maintenance mode off.'); setMaintAsk(false); }} />}
         {estopAsk && <Confirm title={needsReset ? 'Reset safety' : 'Emergency stop'} body={estopBody}
           confirmLabel={needsReset ? 'Reset' : 'Stop everything'} danger={!needsReset}
           onCancel={() => setEstopAsk(false)} onConfirm={doEstop} />}

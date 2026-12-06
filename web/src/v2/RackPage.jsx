@@ -1,50 +1,16 @@
-// The landing "Rack" screen (docs/design-handoff/v2/d-home.html): a plain
-// sentence about today, the day strip, four big switches, one column per
-// shelf, and what the rack did lately.
+// The landing "Rack" screen: the day strip and the reservoir sight glass, the
+// four switches, one card per shelf with the rack face's dial, and the event
+// log. It shows the rack; it does not narrate it. Times and schedules are
+// changed in Rack settings only; this page switches things and runs them.
 import React from 'react';
-import { tankDays } from '../design/vocabulary.js';
-import { useUnit, gate, Switch, Modal, Seg, Lock, useConfirm, hm12, hhmmToH, clockOf, shelfLabel } from './ui.jsx';
-import { useRackConfig, saveSchedule, saveRackSettings, inSpan, todayIn, validHHMM } from './rackdata.js';
+import { TANK_L, tankLiters, tankDays, lcdColor } from '../design/vocabulary.js';
+import { Dial } from '../design/gauges.jsx';
+import { useUnit, gate, Switch, Seg, Lock, useConfirm, hm12, hhmmToH, clockOf, shelfLabel } from './ui.jsx';
+import { useRackConfig, todayIn, validHHMM } from './rackdata.js';
 import { describeEvent, whenLabel } from './events.js';
 
 const pct = (h) => (h / 24) * 100;
 const nowH = () => { const d = new Date(); return d.getHours() + d.getMinutes() / 60; };
-
-// ---- the sentence ---------------------------------------------------------
-export function todayWords({ state, lights, fansOn, window }) {
-  const active = state.shelves.filter((s) => s.active);
-  const lo = state.rack.lightOverride;
-  let a;
-  if (lo) a = `Lights held ${lo.mode} by hand${lo.until ? ' until ' + clockOf(lo.until) : ''}.`;
-  else if (lights && lights.enabled === false) a = 'The lights schedule is off.';
-  else if (lights && !todayIn(lights.days)) a = 'Lights are off today.';
-  else if (lights) a = state.rack.lightOn ? `Lights on until ${hm12(lights.off_time)}.` : `Lights off until ${hm12(lights.on_time)}.`;
-  else a = '';
-  const watering = active.filter((s) => s.status === 'Watering' || s.status === 'Draining');
-  const dry = active.filter((s) => s.status === 'Dry');
-  const fault = active.filter((s) => s.status === 'Sensor Fault');
-  let b;
-  if (!active.length) b = 'No shelf is planted yet.';
-  else if (watering.length) b = `${shelfLabel(watering[0].n)} is ${watering[0].status === 'Draining' ? 'draining back' : 'watering'} now.`;
-  else if (dry.length) b = `${dry.map((s) => shelfLabel(s.n)).join(' and ')} ${dry.length === 1 ? 'is' : 'are'} dry.`;
-  else if (fault.length) b = `${shelfLabel(fault[0].n)} has lost its soil probe.`;
-  else b = active.every((s) => s.probe) ? 'Every shelf has enough water.' : 'Every reporting shelf has enough water.';
-  const head = [a, b].filter(Boolean).join(' ');
-
-  const auto = state.automation || { enabled: false };
-  const w = auto.window;
-  let p;
-  if (state.estop) p = 'The emergency stop is on, so nothing runs until someone resets safety.';
-  else if (state.maintenance) p = 'Maintenance mode is on, so automatic watering is paused.';
-  else if (!auto.enabled) p = 'Automatic watering is off, so a shelf only waters when someone presses Water now.';
-  else if (w && validHHMM(w.start) && validHHMM(w.end)) {
-    const open = inSpan(nowH(), hhmmToH(w.start), hhmmToH(w.end));
-    const later = hhmmToH(w.start) > nowH();
-    p = open ? `The watering window is open until ${hm12(w.end)}.` : `Soaks can start when the watering window opens ${later ? 'at' : 'tomorrow at'} ${hm12(w.start)}.`;
-  } else p = 'Shelves water whenever they dry below their mark.';
-  const wet = active.filter((s) => s.probe && s.hasRule !== false && s.moisture > s.hi && s.status === 'Healthy');
-  return { head, p, wet, fansOn, window };
-}
 
 // ---- the day strip ----------------------------------------------------------
 function Lane({ label, color, span, ticks = [], off }) {
@@ -71,7 +37,7 @@ function DayStrip({ lights, fans, window, runs }) {
     lights ? `Lights ${lights.enabled === false ? 'schedule off' : hm12(lights.on_time) + ' to ' + hm12(lights.off_time)}` : '',
     fans ? `fans ${fans.enabled === false ? 'schedule off' : hm12(fans.on_time) + ' to ' + hm12(fans.off_time)}` : '',
     w ? `watering window ${hm12(window.start)} to ${hm12(window.end)}` : 'watering any time',
-    `${runs.length} ${runs.length === 1 ? 'soak' : 'soaks'} so far today`,
+    `${runs.length} ${runs.length === 1 ? 'soak' : 'soaks'} today`,
   ].filter(Boolean).join(', ');
   return (
     <div className="strip" role="img" aria-label={'Today: ' + desc}>
@@ -82,133 +48,79 @@ function DayStrip({ lights, fans, window, runs }) {
         <span className="nowline" style={{ left: pct(t) + '%' }}></span>
       </div>
       <div className="hours" aria-hidden="true">{[0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => <span key={h} style={{ left: pct(h) + '%' }}>{lbl(h)}</span>)}</div>
-      <div className="strip-note">{runs.length ? `${runs.length} ${runs.length === 1 ? 'soak' : 'soaks'} today, each tick is one.` : 'No soaks yet today.'}</div>
+      <div className="strip-note">{runs.length} {runs.length === 1 ? 'soak' : 'soaks'} today</div>
     </div>
   );
 }
 
-// ---- small dialogs for the switches -----------------------------------------
-function TimesDialog({ title, hint, start, end, allowBlank, onSave, onClose }) {
-  const [a, setA] = React.useState(start || '');
-  const [b, setB] = React.useState(end || '');
-  const [err, setErr] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
-  const blank = !a && !b;
-  const ok = (allowBlank && blank) || (validHHMM(a) && validHHMM(b) && a !== b);
-  const save = async () => {
-    setBusy(true); setErr('');
-    try { await onSave(blank ? null : { start: a, end: b }); onClose(); }
-    catch (e) { setErr((e && e.message) || 'Could not save.'); setBusy(false); }
-  };
+// ---- the reservoir sight glass ------------------------------------------------
+// The level, the lockout floor drawn at the cutoff, and the estimates.
+function Reservoir({ state }) {
+  const on = state.reservoirOnline;
+  const level = on ? state.reservoir : 0;
+  const floor = state.reservoirCutoff;
+  const low = on && state.reservoir <= floor;
   return (
-    <Modal title={title} onClose={onClose}>
-      {hint && <p>{hint}</p>}
-      <div className="grid2" style={{ marginTop: 10 }}>
-        <label className="field"><span>From</span><input type="time" value={a} onChange={(e) => setA(e.target.value)} data-autofocus /></label>
-        <label className="field"><span>To</span><input type="time" value={b} onChange={(e) => setB(e.target.value)} /></label>
+    <section className="glass" aria-label="Reservoir">
+      <div className="hd"><span className="mono">Reservoir</span><span className="mono dim">{TANK_L} L tank · {Math.round(TANK_L / 3.785)} gal</span></div>
+      <div className="body">
+        <div className="tube" role="img" aria-label={on ? `Reservoir ${state.reservoir}%, lockout floor ${floor}%` : 'Reservoir level sensor offline'}>
+          <i style={{ height: level + '%' }}></i>
+          <div className="tk"></div>
+          <div className="floor" style={{ bottom: floor + '%' }}></div>
+        </div>
+        <div className="rd">
+          <div className="pc">{on ? state.reservoir : '—'}<span>%</span></div>
+          <div className="est">
+            {on
+              ? <>est. {tankLiters(state.reservoir)} L on hand<br />est. {tankDays(state.reservoir)} days remaining<br />Estimates · uncalibrated flow</>
+              : <>level sensor offline<br />no fresh reading<br />check the reservoir probe</>}
+          </div>
+        </div>
       </div>
-      {!ok && !blank && <p className="err" style={{ marginTop: 8 }}>Set both times, and make them different.</p>}
-      {err && <p className="err" role="alert" style={{ marginTop: 8 }}>{err}</p>}
-      <div className="btn-row">
-        {allowBlank && <button type="button" className="btn" onClick={() => { setA(''); setB(''); }}>Any time</button>}
-        <button type="button" className="btn" onClick={onClose}>Cancel</button>
-        <button type="button" className="btn primary" disabled={!ok || busy} onClick={save}>{busy ? 'Saving…' : 'Save'}</button>
+      <div className="st">
+        <span className={'lvl ' + (!on || low ? 'bad' : 'ok')}><i className="dia"></i>{!on ? 'Sensor offline' : low ? 'Refill required' : 'Level nominal'}</span>
+        <span className="mono dim">lockout floor · {floor}%</span>
       </div>
-    </Modal>
+    </section>
   );
 }
 
-export function overrideText(live, on) {
-  if (!live) return on ? 'On now' : 'Off now';
-  const t = `Held ${live.mode} by hand${live.until ? ' until ' + clockOf(live.until) : ' until set back'}`;
+// "Forced on until 2:05 PM", with what the relay is really doing when the
+// two disagree; null when it follows its schedule.
+export function forcedText(live, on) {
+  if (!live) return null;
+  const t = `Forced ${live.mode}${live.until ? ' until ' + clockOf(live.until) : ' until cleared'}`;
   return live.mode === 'on' && !on ? t + ' · relay is off' : live.mode === 'off' && on ? t + ' · relay is on' : t;
 }
 
-export function HandDialog({ what, override, on, onSet, onClose }) {
-  const cur = override ? override.mode : 'auto';
-  const [busy, setBusy] = React.useState(false);
-  const set = async (m) => { setBusy(true); const ok = await onSet(m); setBusy(false); if (ok) onClose(); };
-  return (
-    <Modal title={`${what} by hand`} onClose={onClose}>
-      <p>{overrideText(override, on)}. On or Off holds for 2 hours, then the schedule takes back over. Schedule lets go now.</p>
-      <div className="btn-row" style={{ justifyContent: 'flex-start' }}>
-        <Seg label={`${what} by hand`} value={cur} disabled={busy} onChange={set} options={[['on', 'On'], ['off', 'Off'], ['auto', 'Schedule']]} />
-      </div>
-      <div className="btn-row"><button type="button" className="btn" onClick={onClose}>Close</button></div>
-    </Modal>
-  );
-}
-
-// Long press (or right click) on a switch opens its hand control.
-function useLongPress(fn) {
-  const t = React.useRef(0);
-  const fired = React.useRef(false);
-  const start = () => { fired.current = false; clearTimeout(t.current); t.current = setTimeout(() => { fired.current = true; fn(); }, 600); };
-  const stop = () => clearTimeout(t.current);
-  return {
-    onPointerDown: start, onPointerUp: stop, onPointerLeave: stop, onPointerCancel: stop,
-    onContextMenu: (e) => { e.preventDefault(); stop(); fn(); },
-    onClickCapture: (e) => { if (fired.current) { e.preventDefault(); e.stopPropagation(); fired.current = false; } },
-  };
-}
-
 // ---- one shelf ----------------------------------------------------------------
-const STATUS_DOT = { Healthy: 'var(--ok)', Monitoring: 'var(--sun)', Dry: 'var(--warn)', Watering: 'var(--water)', Draining: 'var(--water)',
-  Queued: 'var(--water)', 'Sensor Fault': 'var(--warn)', Disabled: 'var(--faint)', Inactive: 'var(--faint)', Maintenance: 'var(--sun)' };
-const STATUS_WORD = { Healthy: 'Healthy', Monitoring: 'Drying', Dry: 'Dry', Watering: 'Watering', Draining: 'Draining', Queued: 'Queued',
-  'Sensor Fault': 'Probe offline', Disabled: 'Paused', Inactive: 'Empty', Maintenance: 'Maintenance' };
-
-export function verdictFor(s, state) {
-  const auto = state.automation || {};
-  const raw = s.raw || {};
-  const purge = s.purgeDue && s.purgeDue.at ? ` Tray purge due at ${clockOf(s.purgeDue.at)}.` : '';
-  switch (s.status) {
-    case 'Watering': return ['water', `Watering now: the pump runs ${s.cycle && s.cycle.duration ? Math.round(s.cycle.duration / 60) + ' min' : 'for the soak'}, then the tray drains back.`];
-    case 'Draining': return ['water', 'Draining back to the reservoir.' + purge];
-    case 'Queued': return ['water', s.queued ? `Queued to ${s.queued.kind.toLowerCase()} after ${s.queued.behind ? shelfLabel(s.queued.behind) : 'the shelf ahead'}.` : 'Waiting its turn for the pump.'];
-    case 'Sensor Fault': return ['bad', 'The soil probe is not reporting. ' + (raw.offlineBehavior === 'ignore' ? 'It keeps to its schedule anyway.' : 'Automatic watering is locked out for this shelf until it is back.')];
-    case 'Maintenance': return ['warn', 'Maintenance mode: probe alarms are quiet while you work.' + purge];
-    case 'Dry': return ['bad', `Dry: ${s.moisture}% is under the ${s.lo}% mark. ` + (raw.ruleEnabled === false ? 'Automatic watering is off for this shelf; press Water now.'
-      : !auto.enabled || state.maintenance ? 'Automatic watering is off; press Water now.' : 'It waters at the next chance in the watering window.')];
-    case 'Monitoring': return ['warn', `Drying: ${s.moisture}%, close to the ${s.lo}% mark.` + purge];
-    default:
-      if (s.hasRule === false) return ['idle', 'No watering mark set yet. Set one in its settings.'];
-      if (!s.probe) return ['idle', 'No probe reading right now.'];
-      if (s.moisture > s.hi) return ['water', `A little wet. It won't water until it dries under ${s.lo}%.` + purge];
-      return ['ok', `Comfortable. Next soak when it drops under ${s.lo}%.` + purge];
-  }
+export function SpeciesLine({ s }) {
+  const list = s.speciesList && s.speciesList.length ? s.speciesList : (s.assigned ? [{ name: s.species }] : []);
+  if (!list.length) return <div className="pl">Unassigned</div>;
+  const two = list.slice(0, 2).map((x) => x.name).join(' + ');
+  const more = list.length - 2;
+  return <div className="pl">{two}<small>{more > 0 ? `+ ${more} more` : list[0].latin ? <i>{list.map((x) => x.latin).filter(Boolean).slice(0, 2).join(' · ')}</i> : ' '}</small></div>;
 }
 
+// The three readings beside the dial, as the old shelf cards named them.
 function Readings({ s }) {
   const out = (v, b) => b && v != null && v > 0 && (v < b[0] || v > b[1]);
   return (
     <div className="readings">
-      <div><div className="k">Soil moisture</div><div className="v">{s.probe ? s.moisture + '%' : '–'} <small>{s.hasRule === false ? 'no target' : `target ${s.lo}–${s.hi}`}</small></div></div>
-      <div><div className="k">Roots</div><div className={'v' + (out(s.temp, s.tempBand) ? ' out' : '')}>{s.temp > 0 ? s.temp + '°F' : '–'} <small>{s.tempBand ? `${s.tempBand[0]}–${s.tempBand[1]}` : 'no range'}</small></div></div>
-      <div><div className="k">Salts (EC)</div><div className={'v' + (out(s.ec, s.ecBand) ? ' out' : '')}>{s.ec != null ? s.ec : '–'} <small>µS/cm{s.ecBand ? ` · ${s.ecBand[0]}–${s.ecBand[1]}` : ''}</small></div></div>
+      <div><div className="k">Moisture</div><div className="v">{s.probe ? s.moisture : '—'}<small> %VWC</small></div><div className="b">{s.hasRule === false ? 'target · not set' : `target ${s.lo}–${s.hi}`}</div></div>
+      <div><div className="k">Root zone temp</div><div className={'v' + (out(s.temp, s.tempBand) ? ' out' : '')}>{s.temp > 0 ? s.temp : '—'}<small> °F</small></div><div className="b">{s.tempBand ? `band ${s.tempBand[0]}–${s.tempBand[1]}` : 'band · not set'}</div></div>
+      <div><div className="k">Substrate EC</div><div className={'v' + (out(s.ec, s.ecBand) ? ' out' : '')}>{s.ec != null ? s.ec : '—'}<small> µS/cm</small></div><div className="b">{s.ecBand ? `band ${s.ecBand[0]}–${s.ecBand[1]}` : 'band · not set'}</div></div>
     </div>
   );
 }
 
-export function Tank({ s, small }) {
-  const max = Math.max(40, Math.ceil((Math.max(s.hi || 0, s.moisture || 0) * 1.25) / 10) * 10);
-  const sc = (v) => Math.max(0, Math.min(100, (v / max) * 100));
-  const label = s.probe ? `Soil moisture ${s.moisture}%` + (s.hasRule === false ? ', no target set' : `, target ${s.lo} to ${s.hi}`) : 'Soil moisture: no reading';
-  return (
-    <div className={'tank' + (small ? ' small' : '')} role="img" aria-label={label}>
-      {s.hasRule !== false && <span className="band" style={{ bottom: sc(s.lo) + '%', height: Math.max(2, sc(s.hi) - sc(s.lo)) + '%' }}></span>}
-      {s.probe && <span className="fill" style={{ height: sc(s.moisture) + '%' }}></span>}
-      {!small && <span className="val">{s.probe ? s.moisture + '%' : '–'}</span>}
-    </div>
-  );
-}
-
-export function SpeciesLine({ s }) {
-  const list = s.speciesList && s.speciesList.length ? s.speciesList : (s.assigned ? [{ name: s.species }] : []);
-  if (!list.length) return <div className="pl">Empty bay<small>Nothing planted</small></div>;
-  const two = list.slice(0, 2).map((x) => x.name).join(' + ');
-  const more = list.length - 2;
-  return <div className="pl">{two}<small>{more > 0 ? `+ ${more} more` : list[0].latin ? <i>{list.map((x) => x.latin).filter(Boolean).slice(0, 2).join(' · ')}</i> : ' '}</small></div>;
+// What the pump is doing for this shelf right now, in the rack face's words.
+function phaseOf(s) {
+  if (s.cycle) return `${s.cycle.state} · ${Math.round((s.cycle.duration || 0) / 60)} min`;
+  if (s.queued) return `${s.queued.kind} queued${s.queued.behind ? ` · after Shelf ${s.queued.behind}` : ''}`;
+  if (s.purgeDue && s.purgeDue.at) return `Auto purge · valve re-opens ${s.purgeDue.seconds} s at ${clockOf(s.purgeDue.at)}`;
+  return null;
 }
 
 function Bay({ s }) {
@@ -221,14 +133,14 @@ function Bay({ s }) {
   const [ask, confirmNode] = useConfirm();
   const busy = !!s.cycle || !!s.queued;
   const raw = s.raw || {};
-  const act = (label, fn) => async () => { const ok = await fn(s.zoneKey); if (ok) u.say(`${shelfLabel(s.n)}: ${label}. The controller accepted it.`); };
+  const act = (label, fn) => async () => { const ok = await fn(s.zoneKey); if (ok) u.say(`${shelfLabel(s.n)}: ${label}.`); };
   const water = () => ask({
     title: `Water ${shelfLabel(s.n)} now`,
     body: `Run a full soak on ${shelfLabel(s.n)}${raw.durMin ? `: ${raw.durMin} min with the pump on, then ${raw.drainMin || 0} min draining back` : ''}? It starts now, even outside the watering window. One shelf waters at a time.` + (state.maintenance ? ' Maintenance mode is on; this still runs.' : ''),
     confirmLabel: 'Water now',
     onConfirm: act('water now sent', actions.water),
   });
-  const [kind, text] = s.active ? verdictFor(s, state) : s.assigned ? ['idle', 'Paused. Its probe is ignored and nothing waters it.'] : ['idle', 'Empty bay. Assign plants to bring it online.'];
+  const phase = s.active ? phaseOf(s) : null;
   return (
     <section className="bay" aria-label={shelfLabel(s.n)}>
       <header>
@@ -236,9 +148,14 @@ function Bay({ s }) {
         <SpeciesLine s={s} />
         <a className="gear" href={`#shelf-${Number(s.n)}`} aria-label={`${shelfLabel(s.n)} settings`}>⚙︎</a>
       </header>
-      <span className="statuspill" style={{ '--dot': STATUS_DOT[s.status] || 'var(--ok)' }}>{STATUS_WORD[s.status] || s.status}</span>
-      {s.active && <div className="tankrow"><Tank s={s} /><Readings s={s} /></div>}
-      <div className={'verdict ' + kind}>{text}</div>
+      <span className="statuspill" style={{ '--dot': lcdColor(s.status) }}>{s.status}</span>
+      {s.active && (
+        <div className="dialrow">
+          <Dial value={s.moisture} lo={s.lo} hi={s.hi} active={!!s.probe} hasBand={s.hasRule !== false} size={112} />
+          <Readings s={s} />
+        </div>
+      )}
+      {phase && <div className="phase">{phase}</div>}
       {s.active ? (
         <>
           <button type="button" className="big" disabled={!grow.ok || busy} onClick={water}>Water shelf {s.n} now</button>
@@ -247,19 +164,20 @@ function Bay({ s }) {
             <button type="button" disabled={!grow.ok || busy || !raw.purgeSec} title={raw.purgeSec ? `Valve open ${raw.purgeSec} s, pump off` : 'Purge is off for this shelf'} onClick={act('purge sent', actions.purge)}>Purge</button>
             <button type="button" className="stop" disabled={!g0.ok || !busy} onClick={act(s.queued && !s.cycle ? 'taken out of the queue' : 'stop sent', actions.stop)}>{s.queued && !s.cycle ? 'Cancel' : 'Stop'}</button>
           </div>
-          {!grow.ok ? <div className="why">{grow.why}</div> : !raw.purgeSec ? <div className="why">Purge is off for this shelf. Set a purge time in its settings.</div> : null}
-          <div className="last">{s.lastWater && s.lastWater !== '—' ? `Last watered ${s.lastWaterDate || ''} ${s.lastWater}${s.usage && s.usage !== '—' ? ' · ' + s.usage + ' soak' : ''}` : 'Not watered yet'}</div>
+          {!grow.ok && <div className="why">{grow.why}</div>}
+          <div className="last">{s.lastWater && s.lastWater !== '—' ? `Last water ${s.lastWaterDate || ''} ${s.lastWater}${s.usage && s.usage !== '—' ? ' · ' + s.usage : ''}` : 'Not watered yet'}</div>
         </>
       ) : s.assigned ? (
         <>
+          <p className="note">Readings are ignored and nothing waters it.</p>
           <button type="button" className="btn" disabled={!steward.ok} onClick={() => ask({
-            title: `Turn ${shelfLabel(s.n)} back on`, body: `Turn ${shelfLabel(s.n)} back on? Its probe is read again and it waters by its own rule.`,
-            confirmLabel: 'Turn back on', onConfirm: async () => { const ok = await actions.setShelfEnabled(s.zoneKey, true); if (ok) u.say(`${shelfLabel(s.n)} is back on. The controller confirmed it.`); },
-          })}>Turn back on</button>
+            title: `Enable ${shelfLabel(s.n)}`, body: `Turn ${shelfLabel(s.n)} back on? Its probe is read again and it waters by its own rule.`,
+            confirmLabel: 'Enable shelf', onConfirm: async () => { const ok = await actions.setShelfEnabled(s.zoneKey, true); if (ok) u.say(`${shelfLabel(s.n)} is enabled.`); },
+          })}>Enable shelf</button>
           {!steward.ok && <div className="why">{steward.why}</div>}
         </>
       ) : (
-        steward.ok ? <a className="btn" href={`#shelf-${Number(s.n)}`}>Assign plants</a> : <div className="why">{steward.why}</div>
+        steward.ok ? <a className="btn" href={`#shelf-${Number(s.n)}`}>Assign specimen</a> : <div className="why">{steward.why}</div>
       )}
       {confirmNode}
     </section>
@@ -267,79 +185,66 @@ function Bay({ s }) {
 }
 
 // ---- the four switches ---------------------------------------------------------
-function SwitchCard({ title, color, on, checked, onToggle, can, time, onTime, timeLabel, hold, holdForced, onHand, handLabel, canHand }) {
-  const lp = useLongPress(() => { if (onHand && canHand) onHand(); });
+// Auto water and Maintenance switch on and off here. Lights and fans are run
+// by hand here (on / off / auto); their schedules are set in Rack settings.
+function Card({ title, color, on, sub, subHref, forced, children }) {
   return (
     <div className={'sw' + (on ? ' on' : '')} style={{ '--c': color }}>
       <span className="led" aria-hidden="true"></span>
       <div className="t">
         <b>{title}</b>
-        {time != null && <button type="button" className="linkish" disabled={!onTime} onClick={onTime} aria-label={`${timeLabel}, now ${time}`}>{time}</button>}
-        {(hold || onHand) && <span className="holdrow">{hold && <span className={'hold' + (holdForced ? ' forced' : '')}>{hold}</span>}
-          {onHand && canHand && <button type="button" className="handbtn" onClick={onHand} aria-label={handLabel}>by hand</button>}</span>}
+        {sub != null && (subHref ? <a className="linkish" href={subHref}>{sub}</a> : <span className="hold">{sub}</span>)}
+        {forced && <span className="hold forced">{forced}</span>}
       </div>
-      <span {...lp}><Switch checked={checked} onChange={onToggle} disabled={!can} label={title} color={color} title={onHand ? 'Long-press for hand control' : undefined} /></span>
+      {children}
     </div>
   );
 }
 
-function Switches({ cfg, reload }) {
+function Switches({ cfg }) {
   const u = useUnit();
-  const { state, actions, svc } = u;
+  const { state, actions } = u;
   const steward = gate(u.role, u.online, 'Steward');
   const grow = gate(u.role, u.online, 'Grower');
   const [ask, confirmNode] = useConfirm();
-  const [dlg, setDlg] = React.useState(null);
   const auto = state.automation || { enabled: false, window: null };
   const lights = cfg && cfg.lights, fans = cfg && cfg.fans;
   const { lightOn, fanOn, lightOverride, fanOverride } = state.rack;
-  const span = (s) => (s && validHHMM(s.on_time) ? `${hm12(s.on_time)} – ${hm12(s.off_time)}` : 'Not set');
-  const toggleSched = (which, label, cur) => async (v) => {
-    try { await saveSchedule(svc, which, { enabled: v }); await reload(); u.say(`${label} schedule ${v ? 'on' : 'off'}. The controller saved it.`); }
-    catch (e) { u.say(`${label}: ${e.message}`); }
+  const span = (s) => (!s ? 'Not read yet' : s.enabled === false ? 'Schedule off' : validHHMM(s.on_time) ? `${hm12(s.on_time)} – ${hm12(s.off_time)}` : 'Not set');
+  const hand = (what, fn) => async (m) => {
+    if (await fn(m)) u.say(m === 'auto' ? `${what} back on their schedule.` : `${what} forced ${m} for 2 hours.`);
   };
+  const link = (id) => (steward.ok ? '#settings/' + id : null);
   return (
     <>
       <div className="switches">
-        <SwitchCard title="Auto water" color="var(--water)" on={auto.enabled} checked={auto.enabled} can={steward.ok}
-          onToggle={(v) => ask(v
-            ? { title: 'Start automatic watering', body: 'Soaks will start by themselves on every shelf that is on, one shelf at a time, inside the watering window. Make sure every probe is in the soil first.', confirmLabel: 'Start', onConfirm: async () => { if (await actions.setAutomation(true)) u.say('Automatic watering is on. The controller confirmed it.'); } }
-            : { title: 'Stop automatic watering', body: 'No soak will start by itself until this is switched back on. Lights and fans keep their schedules; Water now still works.', confirmLabel: 'Stop', danger: true, onConfirm: async () => { if (await actions.setAutomation(false)) u.say('Automatic watering is off. The controller confirmed it.'); } })}
-          time={auto.window ? `${hm12(auto.window.start)} – ${hm12(auto.window.end)}` : 'Any time'} timeLabel="Change the watering window"
-          onTime={steward.ok ? () => setDlg('window') : null} hold={auto.enabled ? null : 'Only Water now waters'} />
-        <SwitchCard title="Lights" color="var(--sun)" on={lightOn} checked={!lights || lights.enabled !== false} can={steward.ok && !!lights}
-          onToggle={toggleSched('lights', 'Lights')} time={span(lights)} timeLabel="Change the lights schedule"
-          onTime={steward.ok && lights ? () => setDlg('lights') : null}
-          hold={overrideText(lightOverride, lightOn)} holdForced={!!lightOverride}
-          onHand={() => setDlg('hand-lights')} canHand={grow.ok} handLabel="Lights by hand" />
-        <SwitchCard title="Fans" color="var(--fan)" on={fanOn} checked={!fans || fans.enabled !== false} can={steward.ok && !!fans}
-          onToggle={toggleSched('fans', 'Fans')} time={span(fans)} timeLabel="Change the fans schedule"
-          onTime={steward.ok && fans ? () => setDlg('fans') : null}
-          hold={overrideText(fanOverride, fanOn)} holdForced={!!fanOverride}
-          onHand={() => setDlg('hand-fans')} canHand={grow.ok} handLabel="Fans by hand" />
-        <SwitchCard title="Maintenance" color="var(--warn)" on={state.maintenance} checked={state.maintenance} can={steward.ok}
-          onToggle={(v) => ask(v
-            ? { title: 'Turn on maintenance mode', body: 'Pause automatic watering across the rack while you work? Nothing waters by itself. Lights and fans keep running, and you can still water a shelf by hand.', confirmLabel: 'Turn on maintenance', onConfirm: async () => { if (await actions.setMaintenance(true)) u.say('Maintenance mode is on. The controller confirmed it.'); } }
-            : { title: 'Leave maintenance mode', body: 'Resume automatic watering? Shelves water by their own rules again on every shelf that is on.', confirmLabel: 'Resume', onConfirm: async () => { if (await actions.setMaintenance(false)) u.say('Maintenance mode is off. The controller confirmed it.'); } })}
-          hold="Pauses all watering" />
+        <Card title="Auto water" color="var(--water)" on={auto.enabled}
+          sub={auto.window ? `${hm12(auto.window.start)} – ${hm12(auto.window.end)}` : 'Any time'} subHref={link('auto')}>
+          <Switch label="Automatic watering" checked={auto.enabled} disabled={!steward.ok} color="var(--water)" onChange={(v) => ask(v
+            ? { title: 'Start watering automation', body: 'Moisture-triggered soaks will run on every enabled shelf, one shelf at a time, inside the watering window. Make sure every probe is seated in media first.', confirmLabel: 'Start', onConfirm: async () => { if (await actions.setAutomation(true)) u.say('Watering automation on.'); } }
+            : { title: 'Stop watering automation', body: 'No soak will fire from the moisture rules until it is switched back on. Lights and fans keep their schedules; manual watering still works.', confirmLabel: 'Stop', danger: true, onConfirm: async () => { if (await actions.setAutomation(false)) u.say('Watering automation off.'); } })} />
+        </Card>
+        <Card title="Lights" color="var(--sun)" on={lightOn} sub={span(lights)} subHref={link('lights')} forced={forcedText(lightOverride, lightOn)}>
+          <Seg label="Lights by hand" value={lightOverride ? lightOverride.mode : 'auto'} disabled={!grow.ok} onChange={hand('Lights', actions.lights)}
+            options={[['on', 'on'], ['off', 'off'], ['auto', 'auto']]} />
+        </Card>
+        <Card title="Fans" color="var(--fan)" on={fanOn} sub={span(fans)} subHref={link('fans')} forced={forcedText(fanOverride, fanOn)}>
+          <Seg label="Fans by hand" value={fanOverride ? fanOverride.mode : 'auto'} disabled={!grow.ok} onChange={hand('Fans', actions.fans)}
+            options={[['on', 'on'], ['off', 'off'], ['auto', 'auto']]} />
+        </Card>
+        <Card title="Maintenance" color="var(--warn)" on={state.maintenance} sub={state.maintenance ? 'Automation suspended' : 'Off'}>
+          <Switch label="Maintenance mode" checked={state.maintenance} disabled={!steward.ok} color="var(--warn)" onChange={(v) => ask(v
+            ? { title: 'Enter maintenance mode', body: 'Suspend irrigation automation across the rack? Pumps won’t fire from moisture triggers while you work. Lighting keeps running and you can still water a shelf by hand.', confirmLabel: 'Enter maintenance', onConfirm: async () => { if (await actions.setMaintenance(true)) u.say('Maintenance mode on.'); } }
+            : { title: 'Resume automation', body: 'Resume irrigation automation? Moisture triggers run again on all enabled shelves.', confirmLabel: 'Resume', onConfirm: async () => { if (await actions.setMaintenance(false)) u.say('Maintenance mode off.'); } })} />
+        </Card>
       </div>
-      {(!steward.ok || !grow.ok) && <Lock why={!grow.ok ? grow.why : steward.why + (u.online ? ' As a Grower you can still switch lights and fans by hand.' : '')} />}
-      {dlg === 'window' && <TimesDialog title="Watering window" hint="Soaks may start only inside this window. Pick Any time to allow soaks all day."
-        start={auto.window && auto.window.start} end={auto.window && auto.window.end} allowBlank
-        onSave={async (w) => { await saveRackSettings(svc, { window: w }); await actions.refresh(); await reload(); u.say('Watering window saved.'); }} onClose={() => setDlg(null)} />}
-      {(dlg === 'lights' || dlg === 'fans') && <TimesDialog title={dlg === 'lights' ? 'Lights schedule' : 'Fans schedule'} hint="On and off times. They can run past midnight."
-        start={(dlg === 'lights' ? lights : fans).on_time} end={(dlg === 'lights' ? lights : fans).off_time}
-        onSave={async (w) => { await saveSchedule(svc, dlg, { on_time: w.start, off_time: w.end }); await reload(); await actions.refresh(); u.say(`${dlg === 'lights' ? 'Lights' : 'Fans'} schedule saved.`); }} onClose={() => setDlg(null)} />}
-      {dlg === 'hand-lights' && <HandDialog what="Lights" override={lightOverride} on={lightOn} onClose={() => setDlg(null)}
-        onSet={(m) => actions.lights(m)} />}
-      {dlg === 'hand-fans' && <HandDialog what="Fans" override={fanOverride} on={fanOn} onClose={() => setDlg(null)}
-        onSet={(m) => actions.fans(m)} />}
+      {(!steward.ok || !grow.ok) && <Lock why={!grow.ok ? grow.why : steward.why + (u.online ? ' As a Grower you can still run lights and fans by hand.' : '')} />}
       {confirmNode}
     </>
   );
 }
 
-// ---- the feed -------------------------------------------------------------------
+// ---- the event log --------------------------------------------------------------
 export function EventRow({ e, Tag = 'div' }) {
   const [open, setOpen] = React.useState(false);
   const d = describeEvent(e);
@@ -377,34 +282,18 @@ export function RackPage() {
   }, [svc, lastLog && lastLog.id]);
   React.useEffect(() => { const t = setInterval(reload, 60000); return () => clearInterval(t); }, [reload]);
 
-  const words = todayWords({ state, lights: cfg && cfg.lights, fansOn: state.rack.fanOn, window: state.automation && state.automation.window });
   const rackRef = React.useRef(null);
   const [idx, setIdx] = React.useState(0);
   const onScroll = () => { const el = rackRef.current; if (!el) return; const w = el.scrollWidth / Math.max(1, state.shelves.length); setIdx(Math.round(el.scrollLeft / w)); };
   const goto = (i) => { const el = rackRef.current; if (el && el.children[i]) el.children[i].scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' }); };
-  const alertsN = u.alerts.open.length;
-  const floor = state.reservoirCutoff;
-  const STATUS_WORDS = { Operational: 'running normally', Watering: 'watering', Draining: 'draining back', Maintenance: 'maintenance', 'Locked Out': 'locked out', Fault: 'needs attention' };
   return (
     <>
-      <section className="today" aria-label="Today">
-        <div>
-          <div className="mono kick">Today · {u.online ? STATUS_WORDS[state.rackStatus] || state.rackStatus : 'out of reach'}</div>
-          <h2>{words.head}</h2>
-          <p>{words.p}{words.wet.length ? <> <em>{words.wet.map((s) => shelfLabel(s.n)).join(' and ')} {words.wet.length === 1 ? 'is' : 'are'} a little wet</em> and will sit out until {words.wet.length === 1 ? 'it dries' : 'they dry'}.</> : null}</p>
-          <div className="facts">
-            {state.reservoirOnline
-              ? <span className={state.reservoir <= floor ? 'bad' : ''}>Reservoir <b>{state.reservoir}%</b> · about {tankDays(state.reservoir)} {tankDays(state.reservoir) === 1 ? 'day' : 'days'}</span>
-              : <span className="bad">Reservoir <b>sensor offline</b></span>}
-            <span>Pump stops under <b>{floor}%</b></span>
-            <span>Pump <b>{state.rack.pumpOn ? 'running' : 'resting'}</b></span>
-            <span>Alerts <b>{alertsN ? alertsN : 'none'}</b></span>
-          </div>
-        </div>
+      <section className="top" aria-label="Today and the reservoir">
         <DayStrip lights={cfg && cfg.lights} fans={cfg && cfg.fans} window={state.automation && state.automation.window} runs={runs} />
+        <Reservoir state={state} />
       </section>
 
-      <Switches cfg={cfg} reload={reload} />
+      <Switches cfg={cfg} />
 
       <h2 className="sr">Shelves</h2>
       <div className="rack" ref={rackRef} onScroll={onScroll}>
@@ -414,7 +303,7 @@ export function RackPage() {
         {state.shelves.map((s, i) => <button key={s.n} type="button" aria-current={i === idx} aria-label={`Show ${shelfLabel(s.n)}`} onClick={() => goto(i)}><span></span></button>)}
       </div>
 
-      <h3 className="sec-h">What the rack did <a href="#history">Full history</a></h3>
+      <h3 className="sec-h">Event log <a href="#history">Full history ›</a></h3>
       <div className="feed">
         {(state.events || []).slice(0, 8).map((e) => <EventRow key={e.id || e.occurred_at + e.event_type} e={e} />)}
         {!(state.events || []).length && <p className="note">Nothing logged yet.</p>}
