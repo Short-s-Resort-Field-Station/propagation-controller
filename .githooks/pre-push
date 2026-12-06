@@ -1,0 +1,14 @@
+#!/bin/sh
+# Every commit about to be pushed passes tools/public-check.sh first: this
+# repository is public, and nothing that ever held camera code may reach it.
+zero=0000000000000000000000000000000000000000
+top=$(git rev-parse --show-toplevel)
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue   # deleting a branch
+  sh "$top/tools/public-check.sh" "$local_sha" || {
+    echo "pre-push: refused $local_ref -> $remote_ref" >&2
+    status=1
+  }
+done
+exit $status

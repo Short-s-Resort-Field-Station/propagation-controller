@@ -4,9 +4,10 @@
 # runs install.sh. Tests gate the release: a red suite publishes nothing.
 name: release
 #
-# The private twin repo's "testing" branch builds the same way, tagged
-# test-<sha> (Austin, 2026-11-28: a testing branch the Piconium runs). The
-# unit's /etc/propagation-controller/update.json picks which it follows.
+# main builds build-<sha>, testing builds test-<sha> (Austin, 2026-11-28: a
+# testing branch the Piconium runs). The unit's
+# /etc/propagation-controller/update.json picks which it follows. Each channel
+# keeps its newest three releases; the updater only installs the newest.
 on:
   push:
     branches: [main, testing]
@@ -21,6 +22,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # the public check reads the whole history
+      - name: Public check
+        # Camera code lives in the private vision add-on, never here.
+        run: sh tools/public-check.sh HEAD
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -67,3 +73,6 @@ jobs:
           gh release create "$TAG" out/* \
             --title "build ${SHA}" \
             --notes "$(git log -1 --pretty=%s) — auto-built from $(git rev-parse HEAD)"
+          gh release list --limit 100 --json tagName,publishedAt \
+            --jq "[.[] | select(.tagName | startswith(\"${PREFIX}-\"))] | sort_by(.publishedAt) | reverse | .[3:] | .[].tagName" |
+            while read -r old; do gh release delete "$old" --yes --cleanup-tag; done

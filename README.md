@@ -152,6 +152,7 @@ make run-sim     # the whole unit, simulated — http://localhost:8080
 make test        # every package
 make web         # rebuild the two surfaces and embed them
 make linux       # both static x86-64 binaries for the Piconium → bin/
+git config core.hooksPath .githooks   # once per clone: no camera code is ever pushed
 ```
 
 First boot greets you with **Unit Setup** — create the steward account (only
