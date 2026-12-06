@@ -1,6 +1,6 @@
 // Maps propagationd API responses onto the shapes the surfaces draw. The UI is
 // a pure function of what this builds. The stored settings are read in
-// storedSettings.js and the alerts are built in alerts.js.
+// storedSettings.js; the control center works out its alerts in v2/alerts.js.
 import { fmtClock, fmtDate, fmtStamp } from '../common/time.js';
 import { SHELF, RACK } from '../common/status.js';
 
@@ -218,7 +218,11 @@ export function buildShelves({ zonesResp, sensorsResp, rules, maintenance }) {
         speciesId: cfg.species_id || '', profileId: cfg.profile_id || 0, stage: cfg.stage || '',
         // Moisture guards, so a shelf round-trips into a saved profile.
         minIntervalMin: rule ? rule.minimum_interval_minutes : null,
-        maxCycles: rule ? rule.max_cycles_per_day : null,
+        maxCycles: rule ? (rule.max_cycles_per_day ?? null) : null,
+        // The rule's own switch and what it does when the probe goes quiet
+        // (the v2 shelf page); null when the shelf has no rule yet.
+        ruleEnabled: rule ? rule.enabled !== false : null,
+        offlineBehavior: rule ? (rule.sensor_offline_behavior || 'lockout') : null,
       },
       // A probe is present when its sensor is reporting, whatever the value:
       // a probe in air legitimately reads 0.0 %VWC.

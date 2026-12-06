@@ -1,12 +1,10 @@
-// Behaviour of the stateful screens: the shelf detail offers only what the
-// shelf can do, offline controls are inert, the assign modal sends exactly
-// the fields useUnitState.assign reads, and Escape closes the top modal only.
+// Behaviour of the touch face's shelf detail: it offers only what the shelf
+// can do, and offline controls are inert. (The web control center is
+// src/v2, with its own tests.)
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import React from 'react';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { PlateDetail } from './rack/plates-face.jsx';
-import { AssignModal } from './flows.jsx';
-import { Confirm } from './modal.jsx';
 import { SHELF } from '../common/status.js';
 
 afterEach(cleanup);
@@ -60,44 +58,5 @@ describe('PlateDetail', () => {
     fireEvent.click(screen.getAllByText('On')[0]);
     fireEvent.click(screen.getAllByText('Auto')[0]);
     expect(onLight.mock.calls).toEqual([['on'], ['auto']]);
-  });
-});
-
-const profiles = { list: () => Promise.resolve([]), create: noop, update: noop };
-const catalog = [
-  { id: 'ILDE', species: 'Possumhaw Holly', tag: 'ILEX DECIDUA', hab: 'Shrub', lo: 40, hi: 70, ecLo: 500, ecHi: 1500, tempLo: 68, tempHi: 78 },
-];
-
-describe('AssignModal', () => {
-  it('sends the fields useUnitState.assign reads', () => {
-    const onAssign = vi.fn();
-    render(<AssignModal shelfN="02" catalog={catalog} profiles={profiles} onAssign={onAssign} onClose={() => {}}/>);
-    fireEvent.click(screen.getByText('Assign & Activate'));
-    expect(onAssign).toHaveBeenCalledTimes(1);
-    const fields = onAssign.mock.calls[0][0];
-    expect(Object.keys(fields).sort()).toEqual([
-      'drainMin', 'durMin', 'ecHi', 'ecLo', 'hi', 'lo', 'maxCycles', 'minIntervalMin',
-      'profileId', 'profileName', 'purgeAfterMin', 'purgeSec', 'speciesId', 'speciesList', 'stage', 'tempHi', 'tempLo',
-    ]);
-    expect(fields).toMatchObject({ lo: 40, hi: 70, speciesId: 'ILDE', speciesList: [{ name: 'Possumhaw Holly', latin: 'ILEX DECIDUA' }] });
-  });
-
-  it('says so when the species register has not arrived', () => {
-    render(<AssignModal shelfN="02" catalog={[]} profiles={profiles} onAssign={() => {}} onClose={() => {}}/>);
-    expect(screen.getByText(/Species list unavailable/)).toBeTruthy();
-    expect(screen.queryByText('Assign & Activate')).toBeNull();
-  });
-});
-
-describe('Escape', () => {
-  it('closes only the topmost modal', () => {
-    const under = vi.fn(), top = vi.fn();
-    render(<div>
-      <Confirm title="Under" body="" onCancel={under} onConfirm={() => {}}/>
-      <Confirm title="Top" body="" onCancel={top} onConfirm={() => {}}/>
-    </div>);
-    fireEvent.keyDown(window, { key: 'Escape' });
-    expect(top).toHaveBeenCalledTimes(1);
-    expect(under).not.toHaveBeenCalled();
   });
 });

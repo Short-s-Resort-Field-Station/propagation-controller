@@ -258,7 +258,8 @@ describe('assign', () => {
     await waitFor(() => expect(result.current[0].ready).toBe(true));
     let ok;
     await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
-    expect(ok).toBe(true);
+    // Truthy for older callers, but not "true": the rule did not save.
+    expect(ok).toBe('partial');
     expect(result.current[0].toast.text).toBe('Moisture rule: trigger_below out of range');
   });
 
@@ -271,7 +272,7 @@ describe('assign', () => {
       ? json(500, { error: 'database is locked' }) : fetchOk(url, opts)));
     let ok;
     await act(async () => { ok = await result.current[1].assign('zone_3', fields); });
-    expect(ok).toBe(true);
+    expect(ok).toBe('partial');
     expect(calls.some((c) => c.opts.method === 'PATCH')).toBe(true);
     expect(calls.some((c) => c.opts.method === 'PUT' && c.path.endsWith('/moisture-control'))).toBe(false);
     expect(result.current[0].toast.text).toBe('Moisture rule: database is locked');
@@ -300,5 +301,80 @@ describe('assign', () => {
     expect(ok).toBe(false);
     expect(result.current[0].toast.text).toBe('Assign: admin only');
     expect(calls.some((c) => c.opts.method === 'PUT')).toBe(false);
+  });
+});
+
+// The v2 control center: calls and fields the old screens never used.
+describe('v2 additions', () => {
+  const fields = {
+    speciesList: [{ name: 'Possumhaw Holly', latin: 'ILEX DECIDUA' }],
+    lo: 30, hi: 45, durMin: 4, drainMin: 3, purgeAfterMin: 0, purgeSec: 0,
+    ecLo: 0, ecHi: 0, tempLo: 60, tempHi: 80,
+  };
+
+  it('clears one lockout by key, attributed to the surface', async () => {
+    installFetch(() => json(200, { status: 'ok' }));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => { ok = await result.current[1].clearLockout('pump_max_runtime'); });
+    expect(ok).toBe(true);
+    const call = calls.find((c) => c.path === '/safety/lockouts/pump_max_runtime/clear');
+    expect(call.opts.method).toBe('POST');
+    expect(JSON.parse(call.opts.body)).toEqual({ actor: 'manual_web' });
+  });
+
+  it('a refused lockout clear (a live condition) becomes a toast and resolves false', async () => {
+    installFetch(() => json(409, { error: 'lockout "reservoir_low" tracks a live condition and clears itself when the condition resolves' }));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => { ok = await result.current[1].clearLockout('reservoir_low'); });
+    expect(ok).toBe(false);
+    expect(result.current[0].toast.text).toMatch(/Clear lockout: .*clears itself/);
+  });
+
+  it('keeps the raw events and each lockout with its facts', async () => {
+    installFetch(() => json(200, {}));
+    GETS['/events?limit=10'] = { events: [{ id: 1, level: 'info', event_type: 'automation_enabled', message: 'x', occurred_at: iso(0) }] };
+    GETS['/safety/status'] = { emergency_stop: { active: false }, lockouts: [{ key: 'pump_max_runtime', auto: false, reason: 'ran long' }] };
+    try {
+      const { result } = renderHook(() => useUnitState('manual_web'));
+      await waitFor(() => expect(result.current[0].ready).toBe(true));
+      expect(result.current[0].events[0].event_type).toBe('automation_enabled');
+      expect(result.current[0].lockoutInfo).toEqual([{ key: 'pump_max_runtime', auto: false, reason: 'ran long' }]);
+      expect(result.current[0].latched).toEqual(['pump_max_runtime']);
+    } finally {
+      GETS['/events?limit=10'] = { events: [] };
+      GETS['/safety/status'] = { emergency_stop: { active: false }, lockouts: [] };
+    }
+  });
+
+  it('saves a paused shelf without turning it on, and sends the rule switch, probe behavior and no daily cap', async () => {
+    installFetch(() => json(200, {}));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    let ok;
+    await act(async () => {
+      ok = await result.current[1].assign('zone_3', { ...fields, enabled: false, ruleEnabled: false,
+        offlineBehavior: 'ignore', minIntervalMin: 0, maxCycles: null, noDailyCap: true });
+    });
+    expect(ok).toBe(true);
+    const patch = calls.find((c) => c.opts.method === 'PATCH' && c.path === '/irrigation/zones/zone_3');
+    expect(JSON.parse(patch.opts.body).enabled).toBe(false);
+    const put = calls.find((c) => c.opts.method === 'PUT' && c.path === '/irrigation/zones/zone_3/moisture-control');
+    expect(JSON.parse(put.opts.body)).toMatchObject({ enabled: false, sensor_offline_behavior: 'ignore',
+      minimum_interval_minutes: 0, max_cycles_per_day: null, trigger_below: 30, recovered_above: 45, run_duration_seconds: 240 });
+  });
+
+  it('a caller that names none of them turns the shelf on and keeps the stored rule fields', async () => {
+    installFetch(() => json(200, {}));
+    const { result } = renderHook(() => useUnitState('manual_web'));
+    await waitFor(() => expect(result.current[0].ready).toBe(true));
+    await act(async () => { await result.current[1].assign('zone_3', fields); });
+    const patch = calls.find((c) => c.opts.method === 'PATCH' && c.path === '/irrigation/zones/zone_3');
+    expect(JSON.parse(patch.opts.body).enabled).toBe(true);
+    const put = calls.find((c) => c.opts.method === 'PUT' && c.path === '/irrigation/zones/zone_3/moisture-control');
+    expect(JSON.parse(put.opts.body)).toMatchObject({ sensor_offline_behavior: 'lockout', max_cycles_per_day: 4 });
   });
 });

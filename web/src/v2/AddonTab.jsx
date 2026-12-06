@@ -4,11 +4,17 @@
 //   base       the API base ("/propagate/api/v1")
 //   session    null, or { username, role } with the stored role code
 //   theme      "dark" or "light"
-//   navigate   (hash) => void, switches dashboard tabs
-//   toast      (message, kind) => void, the dashboard's toast
+//   navigate   (hash) => void, switches pages
+//   toast      (message, kind) => void, the page's own message line
 // It calls update(ctx) when the session or theme changes and unmount() when
 // the tab closes. A tab that is down or fails to load says so in its place.
+// The shelf cameras are such an add-on: their screens live in the private
+// add-on, never in this package.
 import React from 'react';
+import { BASE } from '../live/api.js';
+
+// The module URL for a tab path from /addons ("/api/v1/vision/ui/tab.js").
+export const addonModuleUrl = (tab) => BASE.replace(/\/api\/v1$/, '') + tab;
 
 // The browser's own module loader. Vite must leave the URL alone: the module
 // is the add-on's, not part of this build.
@@ -65,13 +71,13 @@ export function AddonTab({ addon, url, ctx, importer = browserImport }) {
   }, [sessionKey, ctx.theme, state, addon.name]);
 
   if (!addon.up) {
-    return <div className="addon-tab"><div className="ro-note">{addon.title} is not running.</div></div>;
+    return <div className="addon-tab"><p className="note">{addon.title || addon.name} is not running.</p></div>;
   }
   return (
     <div className="addon-tab">
-      {state === 'failed' && <div className="ro-note">{addon.title} could not be loaded.</div>}
+      {state === 'failed' && <p className="note">{addon.title || addon.name} could not be loaded.</p>}
       {/* The add-on owns everything inside this element. */}
-      <div ref={el} hidden={state === 'failed'}/>
+      <div ref={el} hidden={state === 'failed'} />
     </div>
   );
 }
