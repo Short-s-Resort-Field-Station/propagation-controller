@@ -159,12 +159,8 @@ Each add-on ships as a GitHub release tarball from its own repository, with `SHA
 
 ## 7. Moving existing camera data
 
-On its first start with an empty database, the vision add-on imports the camera tables from the
-controller's database file. It opens that file read-only, at the path given by
-`--import-from /var/lib/propagation-controller/propagation.db`. The tables are `vision_*`: cameras,
-devices with their token hashes (so the Jetson's token keeps working), captures, plants, labels,
-measures, alerts and assessments.
-
-The pictures under `<controller data-dir>/vision/` are copied, not moved, into the add-on's data
-dir. Nothing is deleted from the controller. Its `vision_*` tables stay in place, unused, until a
-later migration removes them once the add-on has run cleanly.
+The camera records moved out of the controller on 2026-12-01. On its first start the add-on copied
+the controller's `vision_*` tables (cameras, devices with their token hashes, captures, plants,
+labels, measures, alerts and assessments) and the pictures into its own database and data dir;
+the controller's migration 015 then dropped those tables. The one-time import has since been
+removed from the add-on, and a new unit starts with an empty camera database.
