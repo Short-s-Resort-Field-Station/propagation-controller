@@ -12,12 +12,14 @@ import { loadRackSettings, saveRackSettings } from './rackSettings.js';
 import { fmtClock } from '../common/time.js';
 import { RACK } from '../common/status.js';
 import { ASSIGN_DEFAULTS } from '../common/shelfSettings.js';
+import { pollPolicy, pollWait, pushWait } from './pollPolicy.js';
 
 // With SSE connected, pushes drive instant refreshes and polling drops to a
 // slow safety net; without it (old proxies, EventSource failure), polling
-// carries the load alone.
-const POLL_MS = 2500;
-const POLL_SLOW_MS = 15000;
+// carries the load alone. The intervals themselves come from pollPolicy.js:
+// slower through the public address, and nothing at all while the page is
+// hidden. This is only how often the timer looks.
+const POLL_TICK_MS = 2500;
 const RULES_EVERY = 12; // moisture rules change rarely; refresh about every 30 s
 const SSE_DEBOUNCE_MS = 300;
 // The clock ticks on its own, independent of the network.
@@ -255,15 +257,22 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
   }, [loadSpecies]);
 
   React.useEffect(() => {
-    refresh();
+    const policy = pollPolicy(typeof location !== 'undefined' ? location.hostname : '');
+    const isHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    let lastRefresh = Date.now();
+    const kick = () => { lastRefresh = Date.now(); refresh(); };
+    kick();
 
     // SSE: any push schedules a debounced refresh (bursts collapse to one).
+    // A hidden page ignores pushes and catches up when it is shown again.
     let sseUp = false;
     let debounce = null;
     let es = null;
     const onPush = () => {
+      const wait = pushWait({ policy, hidden: isHidden(), sinceLast: Date.now() - lastRefresh, debounce: SSE_DEBOUNCE_MS });
+      if (wait == null) return;
       clearTimeout(debounce);
-      debounce = setTimeout(refresh, SSE_DEBOUNCE_MS);
+      debounce = setTimeout(() => { if (!isHidden()) kick(); }, wait);
     };
     if (typeof EventSource !== 'undefined') {
       es = new EventSource(eventsStreamUrl());
@@ -273,16 +282,16 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
         .forEach((t) => es.addEventListener(t, onPush));
     }
 
-    // Polling: fast when SSE is down, a slow heartbeat when it is up. A tick
-    // is skipped while the previous refresh is still in flight.
-    let lastPoll = Date.now();
-    const id = setInterval(() => {
-      const due = sseUp ? POLL_SLOW_MS : POLL_MS;
-      if (Date.now() - lastPoll >= due && !inflightRef.current) {
-        lastPoll = Date.now();
-        refresh();
-      }
-    }, POLL_MS);
+    // Polling: fast when SSE is down, a slow heartbeat when it is up, none
+    // while the page is hidden. A tick is skipped while the previous refresh
+    // is still in flight.
+    const pollDue = () => !inflightRef.current
+      && pollWait({ policy, sseUp, hidden: isHidden(), sinceLast: Date.now() - lastRefresh }) === 0;
+    const id = setInterval(() => { if (pollDue()) kick(); }, POLL_TICK_MS);
+
+    // Shown again after being hidden: refresh at once if one is due.
+    const onVisible = () => { if (pollDue()) kick(); };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
 
     // The clock advances even when every fetch is hanging.
     const clockId = setInterval(() => {
@@ -295,6 +304,7 @@ export function useUnitState(surface /* 'manual_web' | 'manual_touch' */) {
     return () => {
       clearInterval(id);
       clearInterval(clockId);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
       clearTimeout(debounce);
       clearTimeout(toastTimer.current);
       if (es) es.close();
